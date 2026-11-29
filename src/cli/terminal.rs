@@ -205,28 +205,27 @@ fn write_path(output: &mut impl Write, path: &Path) -> io::Result<()> {
     output.write_all(path.as_os_str().as_bytes())
 }
 
+/// Writes a path as one tab-separated field on one line.
+///
+/// Valid UTF-8 runs are written as text with backslash, record separators, and control characters
+/// escaped. Only bytes that are not valid UTF-8 use `\xNN`, so each character has one spelling
+/// regardless of what else the path contains.
 fn write_escaped_path(output: &mut impl Write, path: &Path) -> io::Result<()> {
-    if let Some(path) = path.to_str() {
-        for character in path.chars() {
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for character in chunk.valid().chars() {
             match character {
                 '\\' => output.write_all(b"\\\\")?,
                 '\t' => output.write_all(b"\\t")?,
                 '\n' => output.write_all(b"\\n")?,
                 '\r' => output.write_all(b"\\r")?,
                 character if character.is_control() => {
-                    write!(output, "{}", character.escape_default())?;
+                    write!(output, "{}", character.escape_unicode())?;
                 }
                 character => write!(output, "{character}")?,
             }
         }
-        return Ok(());
-    }
-
-    for byte in path.as_os_str().as_bytes() {
-        match byte {
-            b'\\' => output.write_all(b"\\\\")?,
-            b' '..=b'~' => output.write_all(std::slice::from_ref(byte))?,
-            byte => write!(output, "\\x{byte:02x}")?,
+        for byte in chunk.invalid() {
+            write!(output, "\\x{byte:02x}")?;
         }
     }
     Ok(())
@@ -294,7 +293,22 @@ mod tests {
         terminal
             .write_results_to(&mut output, &[result(path)])
             .unwrap();
-        assert_eq!(output, b"0.500\ta\\\\b\\xff\\x0a.png\n");
+        assert_eq!(output, b"0.500\ta\\\\b\\xff\\n.png\n");
+    }
+
+    #[test]
+    fn text_output_keeps_valid_utf8_readable_around_invalid_bytes() {
+        let terminal = Terminal::new(OutputFormat::Text, true);
+        let mut bytes = "café".as_bytes().to_vec();
+        bytes.extend_from_slice(b"\xff\x1b.jpg");
+        let path = PathBuf::from(OsString::from_vec(bytes));
+        let mut output = Vec::new();
+
+        terminal
+            .write_results_to(&mut output, &[result(path)])
+            .unwrap();
+
+        assert_eq!(output, "0.500\tcafé\\xff\\u{1b}.jpg\n".as_bytes());
     }
 
     #[test]
