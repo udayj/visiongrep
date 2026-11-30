@@ -296,7 +296,7 @@ input[type=number]{font:13px var(--mono);width:96px;padding:4px 6px;border:1.5px
   <section class="card"><div class="k">scan.rs · terminal.rs</div><h3>Exact path bytes</h3>
     <ul><li>Paths are stored as BLOBs of native Unix bytes and sorted bytewise.</li><li>Text output escapes control characters as <code>\u{…}</code> and only invalid UTF-8 bytes as <code>\xNN</code>, keeping valid text readable; <code>-0</code> writes paths raw.</li><li><code>--json</code> refuses non-UTF-8 paths rather than corrupting them.</li></ul></section>
   <section class="card"><div class="k">artifacts.rs owns</div><h3>Pinned model contract</h3>
-    <ul><li>OpenCLIP ViT-B/32-256 DataComp s34b b86k. Vision is dynamic INT8; the final projection and first block stay FP32.</li><li>Revisions, sizes and SHA-256s are compiled in.</li><li>Text is padded to 77 tokens with pad id 0, so EOT pooling matches the reference.</li></ul></section>
+    <ul><li>OpenCLIP ViT-B/32-256 DataComp s34b b86k. Vision is dynamic INT8; the final projection and first block stay FP32.</li><li>Revisions, sizes and SHA-256s are compiled in. Download URLs are built from the revisions, and a test checks that the contract strings name the same revisions and digests.</li><li>Text is padded to 77 tokens with pad id 0, so EOT pooling matches the reference.</li></ul></section>
   <section class="card"><div class="k">decode/ owns</div><h3>Bounded decoding</h3>
     <ul><li>Dimensions and estimated working memory are checked before any pixel is decoded: ≤ 100 MP and ≤ 512 MiB.</li><li>RAW: the largest valid embedded JPEG (≤ 64 MiB), short edge ≥ 256. Container walks cap IFDs and boxes.</li><li>EXIF orientation is applied before preprocessing.</li></ul></section>
 </div>
@@ -870,7 +870,7 @@ function ladder(btnId, ladId, rungs, scenarios) {
   draw();
 }
 ladder("artBtns", "artLadder", [
-  { t: "Fast mode and <code>&lt;file&gt;.verified.json</code> matches the file's identity?", s: "manifest v1 · binds revision, sha256 and size to the installed file" },
+  { t: "Fast mode and <code>&lt;file&gt;.verified.json</code> matches the file's identity?", s: "manifest v1 · binds the pinned sha256 to the installed file's size and mtime" },
   { t: "✓ Use it. No hashing.", end: true },
   { t: "File exists, size matches and SHA-256 matches?", s: "streams the whole file through sha2" },
   { t: "✓ Write a fresh manifest and use it.", end: true },
