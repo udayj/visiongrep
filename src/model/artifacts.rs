@@ -22,9 +22,6 @@ const RCLIP_MODEL_REVISION: &str = "17b9d07433aad73f70d338d8a1c7a4cef83887e0";
 const VISION_MODEL_REVISION: &str = "eb7afd0e67f255f36008bbd4b05cfcaeb47504f0";
 const TEXT_MODEL_REVISION: &str = RCLIP_MODEL_REVISION;
 const TOKENIZER_REVISION: &str = OPENCLIP_MODEL_REVISION;
-const VISION_MODEL_URL: &str = "https://huggingface.co/udayjjw/visiongrep/resolve/eb7afd0e67f255f36008bbd4b05cfcaeb47504f0/visual-int8-e.onnx";
-const TEXT_MODEL_URL: &str = "https://huggingface.co/yurijmikhalevich/rclip-models/resolve/17b9d07433aad73f70d338d8a1c7a4cef83887e0/ViT-B-32-256-datacomp_s34b_b86k/textual.onnx";
-const TOKENIZER_URL: &str = "https://huggingface.co/laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K/resolve/4afec35ffe57a943d569ff7ee888061830164da8/tokenizer.json";
 
 pub(super) const VISION_MODEL_SHA256: &str =
     "f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe";
@@ -41,33 +38,48 @@ pub(crate) enum ArtifactVerification {
     Full,
 }
 
+/// A pinned Hugging Face file: the download location and the content it must have.
 #[derive(Debug, Clone, Copy)]
 struct ArtifactSpec {
     name: &'static str,
-    url: &'static str,
+    repository: &'static str,
     revision: &'static str,
+    file: &'static str,
     sha256: &'static str,
     size: u64,
 }
 
+impl ArtifactSpec {
+    /// Derives the URL from the pinned revision so the two cannot drift apart.
+    fn url(&self) -> String {
+        format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            self.repository, self.revision, self.file,
+        )
+    }
+}
+
 const VISION_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP vision model",
-    url: VISION_MODEL_URL,
+    repository: "udayjjw/visiongrep",
     revision: VISION_MODEL_REVISION,
+    file: "visual-int8-e.onnx",
     sha256: VISION_MODEL_SHA256,
     size: VISION_MODEL_SIZE,
 };
 const TEXT_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP text model",
-    url: TEXT_MODEL_URL,
+    repository: "yurijmikhalevich/rclip-models",
     revision: TEXT_MODEL_REVISION,
+    file: "ViT-B-32-256-datacomp_s34b_b86k/textual.onnx",
     sha256: TEXT_MODEL_SHA256,
     size: TEXT_MODEL_SIZE,
 };
 const TOKENIZER: ArtifactSpec = ArtifactSpec {
     name: "CLIP tokenizer",
-    url: TOKENIZER_URL,
+    repository: "laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K",
     revision: TOKENIZER_REVISION,
+    file: "tokenizer.json",
     sha256: TOKENIZER_SHA256,
     size: TOKENIZER_SIZE,
 };
@@ -78,12 +90,13 @@ struct ArtifactIdentity {
     modified_unix_ns: u128,
 }
 
+/// Records that the file with `identity` was hashed and matched `sha256`.
+///
+/// The digest alone identifies the content, so the manifest stores nothing else about the spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct VerifiedArtifactManifest {
     version: u32,
-    revision: String,
     sha256: String,
-    expected_size: u64,
     identity: ArtifactIdentity,
 }
 
@@ -261,9 +274,7 @@ fn verified_manifest_matches(
 
     Ok(manifest.is_some_and(|manifest| {
         manifest.version == VERIFIED_MANIFEST_VERSION
-            && manifest.revision == spec.revision
             && manifest.sha256 == spec.sha256
-            && manifest.expected_size == spec.size
             && manifest.identity == identity
     }))
 }
@@ -298,9 +309,7 @@ fn write_verified_manifest(spec: ArtifactSpec, destination: &Path) -> Result<(),
     };
     let manifest = VerifiedArtifactManifest {
         version: VERIFIED_MANIFEST_VERSION,
-        revision: spec.revision.to_owned(),
         sha256: spec.sha256.to_owned(),
-        expected_size: spec.size,
         identity,
     };
     let marker_path = verified_manifest_path(destination);
@@ -367,11 +376,12 @@ fn download_artifact(
     on_event(ArtifactEvent::DownloadStarted {
         artifact: spec.name,
     });
-    let mut response = reqwest::blocking::get(spec.url)
+    let url = spec.url();
+    let mut response = reqwest::blocking::get(&url)
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|source| VisionGrepError::DownloadRequest {
             artifact: spec.name,
-            url: spec.url.to_owned(),
+            url,
             source,
         })?;
     let content_length = response.content_length();
@@ -416,7 +426,7 @@ fn install_download(
             .read(&mut buffer)
             .map_err(|source| VisionGrepError::DownloadRead {
                 artifact: spec.name,
-                url: spec.url.to_owned(),
+                url: spec.url(),
                 source,
             })?;
         if read == 0 {
@@ -522,13 +532,34 @@ mod tests {
         "2127de9293abf1503418b9f78b3d530cdd2263417064815ee46b7ecdf1215ddc";
     const GOOD_SHA256: &str = "770e607624d689265ca6c44884d0807d9b054d23c473c106c72be9de08b7376c";
 
-    fn spec(revision: &'static str, sha256: &'static str, size: u64) -> ArtifactSpec {
+    fn spec(sha256: &'static str, size: u64) -> ArtifactSpec {
         ArtifactSpec {
             name: "test artifact",
-            url: "https://example.invalid/artifact",
-            revision,
+            repository: "example/artifacts",
+            revision: "revision-a",
+            file: "artifact.bin",
             sha256,
             size,
+        }
+    }
+
+    #[test]
+    fn artifact_urls_resolve_the_pinned_revision() {
+        for (spec, url) in [
+            (
+                VISION_MODEL,
+                "https://huggingface.co/udayjjw/visiongrep/resolve/eb7afd0e67f255f36008bbd4b05cfcaeb47504f0/visual-int8-e.onnx",
+            ),
+            (
+                TEXT_MODEL,
+                "https://huggingface.co/yurijmikhalevich/rclip-models/resolve/17b9d07433aad73f70d338d8a1c7a4cef83887e0/ViT-B-32-256-datacomp_s34b_b86k/textual.onnx",
+            ),
+            (
+                TOKENIZER,
+                "https://huggingface.co/laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K/resolve/4afec35ffe57a943d569ff7ee888061830164da8/tokenizer.json",
+            ),
+        ] {
+            assert_eq!(spec.url(), url);
         }
     }
 
@@ -541,7 +572,7 @@ mod tests {
         let mut events = Vec::new();
 
         install_download(
-            spec("revision-a", VERIFIED_SHA256, BODY.len() as u64),
+            spec(VERIFIED_SHA256, BODY.len() as u64),
             &mut response,
             None,
             &destination,
@@ -551,11 +582,8 @@ mod tests {
 
         assert_eq!(fs::read(&destination).unwrap(), BODY);
         assert!(
-            verified_manifest_matches(
-                spec("revision-a", VERIFIED_SHA256, BODY.len() as u64),
-                &destination,
-            )
-            .unwrap()
+            verified_manifest_matches(spec(VERIFIED_SHA256, BODY.len() as u64), &destination,)
+                .unwrap()
         );
         assert!(
             events
@@ -575,7 +603,7 @@ mod tests {
         fs::write(&destination, b"verified artifact").unwrap();
         let mut events = Vec::new();
         let mut timing = TimingRecorder::new(true, timing_metadata());
-        let spec = spec("revision-a", VERIFIED_SHA256, 17);
+        let spec = spec(VERIFIED_SHA256, 17);
         write_verified_manifest(spec, &destination).unwrap();
 
         ensure_artifact(
@@ -599,7 +627,7 @@ mod tests {
         fs::write(&destination, b"previous artifact").unwrap();
 
         let error = install_download(
-            spec("revision-a", GOOD_SHA256, 3),
+            spec(GOOD_SHA256, 3),
             &mut response,
             Some(3),
             &destination,
@@ -620,7 +648,7 @@ mod tests {
             fs::write(&destination, b"previous artifact").unwrap();
             let mut response = Cursor::new(b"good");
             let error = install_download(
-                spec("revision-a", GOOD_SHA256, 4),
+                spec(GOOD_SHA256, 4),
                 &mut response,
                 Some(advertised_size),
                 &destination,
@@ -645,7 +673,7 @@ mod tests {
             for content_length in [None, Some(4)] {
                 let directory = tempfile::tempdir().unwrap();
                 let destination = directory.path().join("artifact.bin");
-                let spec = spec("revision-a", GOOD_SHA256, 4);
+                let spec = spec(GOOD_SHA256, 4);
                 fs::write(&destination, b"good").unwrap();
                 write_verified_manifest(spec, &destination).unwrap();
                 let marker = verified_manifest_path(&destination);
@@ -682,9 +710,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("artifact.bin");
         fs::write(&destination, b"verified artifact").unwrap();
-        let old_spec = spec("old-revision", VERIFIED_SHA256, 17);
-        let current_spec = spec("current-revision", VERIFIED_SHA256, 17);
+        let old_spec = spec(GOOD_SHA256, 17);
+        let current_spec = spec(VERIFIED_SHA256, 17);
         write_verified_manifest(old_spec, &destination).unwrap();
+        assert!(!verified_manifest_matches(current_spec, &destination).unwrap());
         let mut timing = TimingRecorder::disabled(timing_metadata());
 
         ensure_artifact(
@@ -703,7 +732,7 @@ mod tests {
     fn explicit_full_verification_detects_corruption_even_with_a_marker() {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("artifact.bin");
-        let spec = spec("revision-a", VERIFIED_SHA256, 17);
+        let spec = spec(VERIFIED_SHA256, 17);
         fs::write(&destination, b"verified artifact").unwrap();
         write_verified_manifest(spec, &destination).unwrap();
         fs::write(&destination, b"corrupted-artifac").unwrap();
@@ -715,7 +744,7 @@ mod tests {
     fn malformed_manifest_is_never_trusted() {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("artifact.bin");
-        let spec = spec("revision-a", VERIFIED_SHA256, 17);
+        let spec = spec(VERIFIED_SHA256, 17);
         fs::write(&destination, b"verified artifact").unwrap();
         fs::write(verified_manifest_path(&destination), b"not json").unwrap();
 
@@ -748,7 +777,7 @@ mod tests {
         let mut response = InterruptedReader { first_read: false };
 
         let error = install_download(
-            spec("revision-a", GOOD_SHA256, 4),
+            spec(GOOD_SHA256, 4),
             &mut response,
             None,
             &destination,
