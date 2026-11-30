@@ -563,6 +563,23 @@ mod tests {
         }
     }
 
+    /// The contracts stay literal so a persisted-format change is a visible edit, but every pinned
+    /// revision and digest they mention must match the artifacts actually installed.
+    #[test]
+    fn embedding_contracts_name_the_pinned_artifacts() {
+        let image = format!(
+            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};quant=dynamic-int8-v1;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization",
+            VISION_MODEL.revision, VISION_MODEL.sha256,
+        );
+        let query = format!(
+            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};tokenizer_sha256={};tokens=openclip-77-pad-0",
+            TEXT_MODEL.revision, TEXT_MODEL.sha256, TOKENIZER.sha256,
+        );
+
+        assert_eq!(IMAGE_EMBEDDING_CONTRACT, image);
+        assert_eq!(QUERY_EMBEDDING_CONTRACT, query);
+    }
+
     #[test]
     fn download_accepts_a_response_without_content_length() {
         const BODY: &[u8] = b"verified artifact";
