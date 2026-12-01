@@ -332,14 +332,6 @@ fn write_verified_manifest(spec: ArtifactSpec, destination: &Path) -> Result<(),
         }
     })?;
     temporary
-        .as_file_mut()
-        .flush()
-        .map_err(|source| VisionGrepError::ArtifactFile {
-            operation: "flushing verified artifact manifest",
-            path: marker_path.clone(),
-            source,
-        })?;
-    temporary
         .as_file()
         .sync_all()
         .map_err(|source| VisionGrepError::ArtifactFile {
@@ -449,14 +441,6 @@ fn install_download(
         })?;
         on_event(ArtifactEvent::BytesRead { bytes });
     }
-    temporary
-        .flush()
-        .map_err(|source| VisionGrepError::ArtifactFile {
-            operation: "flushing temporary download",
-            path: temporary.path().to_owned(),
-            source,
-        })?;
-
     if total_bytes != spec.size {
         return Err(VisionGrepError::ArtifactSize {
             file: destination.to_owned(),

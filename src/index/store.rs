@@ -41,22 +41,22 @@ impl IndexLocation {
     /// Resolves aliases so a database and its lock always use the same filesystem location.
     pub(crate) fn resolve(
         search_root: &Path,
-        requested: Option<&Path>,
+        custom_path: Option<&Path>,
     ) -> Result<Self, VisionGrepError> {
-        let Some(requested) = requested else {
+        let Some(custom_path) = custom_path else {
             return Self::validate(search_root.join(INDEX_FILE_NAME));
         };
-        if requested.file_name().is_none() {
+        if custom_path.file_name().is_none() {
             return Err(VisionGrepError::IndexPathWithoutFileName {
-                path: requested.to_owned(),
+                path: custom_path.to_owned(),
             });
         }
-        let path = if requested.is_absolute() {
-            requested.to_owned()
+        let path = if custom_path.is_absolute() {
+            custom_path.to_owned()
         } else {
             std::env::current_dir()
                 .map_err(VisionGrepError::Io)?
-                .join(requested)
+                .join(custom_path)
         };
         let parent = path
             .parent()
@@ -853,10 +853,10 @@ mod tests {
     #[test]
     fn custom_index_requires_a_file_name() {
         let root = tempfile::tempdir().unwrap();
-        for requested in [Path::new(""), Path::new("/")] {
+        for custom_path in [Path::new(""), Path::new("/")] {
             assert!(matches!(
-                IndexLocation::resolve(root.path(), Some(requested)),
-                Err(VisionGrepError::IndexPathWithoutFileName { path }) if path == requested
+                IndexLocation::resolve(root.path(), Some(custom_path)),
+                Err(VisionGrepError::IndexPathWithoutFileName { path }) if path == custom_path
             ));
         }
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -865,14 +865,14 @@ mod tests {
     #[test]
     fn custom_index_rejects_an_existing_directory() {
         let root = tempfile::tempdir().unwrap();
-        let requested = root.path().canonicalize().unwrap().join("index-directory");
-        fs::create_dir(&requested).unwrap();
+        let custom_path = root.path().canonicalize().unwrap().join("index-directory");
+        fs::create_dir(&custom_path).unwrap();
         assert!(matches!(
-            IndexLocation::resolve(root.path(), Some(&requested)),
-            Err(VisionGrepError::IndexPathIsDirectory { path }) if path == requested
+            IndexLocation::resolve(root.path(), Some(&custom_path)),
+            Err(VisionGrepError::IndexPathIsDirectory { path }) if path == custom_path
         ));
-        assert!(requested.is_dir());
-        assert_eq!(fs::read_dir(&requested).unwrap().count(), 0);
+        assert!(custom_path.is_dir());
+        assert_eq!(fs::read_dir(&custom_path).unwrap().count(), 0);
     }
 
     #[test]
@@ -896,9 +896,9 @@ mod tests {
     fn custom_index_rejects_a_missing_parent_without_creating_it() {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("missing");
-        let requested = parent.join("index.db");
+        let custom_path = parent.join("index.db");
         assert!(matches!(
-            IndexLocation::resolve(root.path(), Some(&requested)),
+            IndexLocation::resolve(root.path(), Some(&custom_path)),
             Err(VisionGrepError::IndexFile { path, source, .. })
                 if path == parent && source.kind() == std::io::ErrorKind::NotFound
         ));
