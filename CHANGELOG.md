@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - Index the first frame of GIFs, the first page of TIFFs, and embedded JPEG previews in supported
   camera RAW files. Add HEIC and HEIF support on macOS.
@@ -13,6 +13,14 @@
   by `--reindex`.
 - Requests on an index being indexed or reindexed wait for that job to finish and print a
   waiting message to stderr unless `--quiet` is set.
+- Cut text-query cold start: load the tokenizer while ONNX Runtime builds the text session, and
+  start building that session as soon as the shared server binds its socket. On an Apple M4 Pro,
+  one-shot searches drop from 212 to 177 ms and cold server searches from 206 to 161 ms.
+- Validate `--image` queries before contacting the shared server, so invalid queries fail with
+  the same errors as an in-process run and start no server.
+- Escape non-printable characters in text-output paths per UTF-8 chunk: valid parts of a partly
+  invalid path stay readable and only invalid bytes use `\xNN`.
+- Tell agents in the README snippet when to stop searching for a subject that is not there.
 
 ## 0.4.2
 
