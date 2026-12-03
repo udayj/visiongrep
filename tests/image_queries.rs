@@ -39,6 +39,7 @@ fn search_image(
     let mut command = Command::new(env!("CARGO_BIN_EXE_visiongrep"));
     model_cache::prevent_downloads(&mut command);
     let output = command
+        .arg("--no-server")
         .arg("--image")
         .arg(query)
         .arg(corpus)

@@ -14,7 +14,7 @@ pub(super) fn link_models(cache: &Path, artifacts: &[&str]) {
         let source = installed_cache.join("visiongrep/models").join(name);
         assert!(
             source.is_file(),
-            "missing {}; run cargo build --release and sh scripts/prepare-test-models.sh first",
+            "missing {}; run cargo build and sh scripts/prepare-test-models.sh first",
             source.display(),
         );
         std::os::unix::fs::symlink(source.canonicalize().unwrap(), models.join(name)).unwrap();

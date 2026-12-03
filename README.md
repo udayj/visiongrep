@@ -133,9 +133,14 @@ uses about 400–600 MiB with both models loaded and exits after 10 minutes with
 Run `visiongrep server stop` to request shutdown. Active requests finish before the server exits.
 To run it in the foreground, use `visiongrep server run`.
 
-Use `--no-server` to run a search or `index` in-process. Searches with `--no-cache`,
-`--verify-models`, or `--timing` always run in-process. A search or indexing command also runs
-in-process if it cannot reach the server.
+Use `--no-server` to run a search or `index` in-process. Searches with `--no-cache` or
+`--verify-models` always run in-process. A search or indexing command also runs in-process if it
+cannot reach the server.
+
+`--timing` writes a JSON phase report to stderr, or to `--timing-file PATH`. A search served by the
+shared server reports the server's phases plus connection and socket transport time, and its
+`environment.execution` records `"mode": "shared_server"` and whether each model session was
+already loaded. Add `--no-server` to time an in-process run.
 
 ## Index cache and reindexing
 

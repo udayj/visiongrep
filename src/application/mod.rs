@@ -223,6 +223,7 @@ pub(crate) fn prepare_index(
         || {
             on_event(SearchEvent::WaitingForIndex);
         },
+        &mut timing,
     )?;
     let files = discover_images(&root)?;
     refresh_index(&root, &files, &mut index, models, on_event, &mut timing)?;
@@ -250,7 +251,6 @@ fn search_cached(
     } else {
         CacheState::Absent
     });
-    let started = timing.start();
     let mut index = ImageIndex::open(
         location,
         root.filesystem_path(),
@@ -258,8 +258,8 @@ fn search_cached(
         || {
             on_event(SearchEvent::WaitingForIndex);
         },
+        timing,
     )?;
-    timing.record(Phase::IndexOpenSchemaInitialization, started);
     let files = discover(root, timing)?;
     if options.cache_mode == CacheMode::Reindex {
         let started = timing.start();
@@ -284,11 +284,18 @@ fn search_cached(
             on_event,
             timing,
         )?;
+        let installation_started = timing.start();
         staged.install()?;
+        timing.record(Phase::IndexInstallation, installation_started);
         return Ok(results);
     }
     refresh_index(root, &files, &mut index, models, on_event, timing)?;
-    search_index(root, query, options, &mut index, models, on_event, timing)
+    let results = search_index(root, query, options, &mut index, models, on_event, timing)?;
+    // Closing the last connection checkpoints the write-ahead log and releases the index lock.
+    let close_started = timing.start();
+    drop(index);
+    timing.record(Phase::IndexClose, close_started);
+    Ok(results)
 }
 
 fn search_index(
@@ -384,7 +391,14 @@ mod tests {
     fn seed_index(root: &Path, paths: &[&Path]) -> IndexLocation {
         let canonical_root = root.canonicalize().unwrap();
         let location = IndexLocation::resolve(&canonical_root, None).unwrap();
-        ImageIndex::open(&location, &canonical_root, embedding_contract(), || {}).unwrap();
+        ImageIndex::open(
+            &location,
+            &canonical_root,
+            embedding_contract(),
+            || {},
+            &mut TimingRecorder::disabled(crate::model::timing_metadata()),
+        )
+        .unwrap();
         let connection = Connection::open(location.path()).unwrap();
         for path in paths {
             let metadata = fs::metadata(root.join(path)).unwrap();
@@ -458,6 +472,7 @@ mod tests {
             &directory.path().canonicalize().unwrap(),
             embedding_contract(),
             || {},
+            &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
         .unwrap();
         assert_eq!(index.all_embeddings(directory.path()).unwrap().len(), 2);
@@ -544,6 +559,7 @@ mod tests {
                     &root.path().canonicalize().unwrap(),
                     embedding_contract(),
                     || {},
+                    &mut TimingRecorder::disabled(crate::model::timing_metadata()),
                 )
                 .unwrap();
                 assert!(index.all_embeddings(root.path()).unwrap().is_empty());
@@ -562,6 +578,7 @@ mod tests {
             &directory.path().canonicalize().unwrap(),
             embedding_contract(),
             || {},
+            &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
         .unwrap();
         index.upsert_query_embedding("robot", &embedding()).unwrap();

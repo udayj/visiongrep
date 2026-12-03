@@ -250,6 +250,81 @@ fn cached_results_match_with_and_without_server_and_preserve_path_bytes() {
     );
 }
 
+fn phase_names(timing: &serde_json::Value) -> Vec<&str> {
+    timing["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|phase| phase["phase"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn timed_search_is_served_by_the_server_and_reports_its_phases() {
+    let fixture = Fixture::new();
+    assert!(fixture.seed_cached_image(std::ffi::OsStr::new("photo.png")));
+    let flags = ["--json", "--threshold", "-1", "--timing"];
+    let one_shot = fixture.search(&[&flags[..], &["--no-server"]].concat());
+    assert_status(&one_shot, 0);
+    let one_shot_timing: serde_json::Value = serde_json::from_slice(&one_shot.stderr).unwrap();
+    assert_eq!(
+        one_shot_timing["environment"]["execution"]["mode"],
+        "in_process"
+    );
+
+    let _server = fixture.start_server();
+    let timing_path = fixture.scratch.path().join("timing.json");
+    let served = fixture
+        .search_command(&flags)
+        .arg("--timing-file")
+        .arg(&timing_path)
+        .output()
+        .unwrap();
+    assert_status(&served, 0);
+    assert_eq!(served.stdout, one_shot.stdout);
+    assert!(served.stderr.is_empty());
+
+    let timing: serde_json::Value =
+        serde_json::from_slice(&fs::read(&timing_path).unwrap()).unwrap();
+    assert_eq!(timing["schema_version"], one_shot_timing["schema_version"]);
+    assert_eq!(
+        timing["environment"]["execution"],
+        serde_json::json!({
+            "mode": "shared_server",
+            "model_sessions": {"text": "unloaded", "vision": "unloaded"},
+        })
+    );
+    assert_eq!(timing["environment"]["corpus_size"], 1);
+    assert_eq!(timing["environment"]["query_cache_state"], "hit");
+    assert_eq!(timing["environment"]["index_cache_state"], "hit");
+    assert_eq!(
+        phase_names(&timing),
+        [
+            "server_connection",
+            "socket_transport",
+            "path_validation_canonicalization",
+            "recursive_discovery_metadata",
+            "index_lock_wait",
+            "index_open_schema_initialization",
+            "stale_entry_reconciliation",
+            "changed_missing_image_detection",
+            "query_cache_lookup",
+            "cached_vector_loading_deserialization",
+            "similarity_scoring",
+            "top_k_selection",
+            "index_close",
+            "output_serialization",
+        ]
+    );
+    let phase_total: f64 = timing["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|phase| phase["elapsed_ms"].as_f64().unwrap())
+        .sum();
+    assert!(phase_total <= timing["total_wall_ms"].as_f64().unwrap());
+}
+
 #[test]
 fn all_output_formats_match_for_a_cached_search() {
     let fixture = Fixture::new();
@@ -378,10 +453,16 @@ fn special_modes_bypass_a_running_socket() {
             }
         }
     });
-    // A normal search connects and fails, proving that the fake server is reachable.
+    // A normal or timed search connects and fails, proving that the fake server is reachable.
     assert_eq!(fixture.search(&[]).status.code(), Some(2));
-    for flag in ["--no-cache", "--verify-models", "--timing", "--no-server"] {
-        assert_eq!(fixture.search(&[flag]).status.code(), Some(1), "{flag}");
+    assert_eq!(fixture.search(&["--timing"]).status.code(), Some(2));
+    for flags in [
+        &["--no-cache"][..],
+        &["--verify-models"],
+        &["--no-server"],
+        &["--no-server", "--timing"],
+    ] {
+        assert_eq!(fixture.search(flags).status.code(), Some(1), "{flags:?}");
     }
     let opted_out_stop = fixture
         .command()
@@ -467,6 +548,7 @@ fn stop_replies_before_an_in_flight_request_finishes_and_then_removes_the_socket
             "top": 5,
             "threshold": -1.0,
             "reindex": false,
+            "timing": false,
         }
     });
     // Queue the search connection before stop, keeping its request in flight until stop replies.
@@ -486,7 +568,8 @@ fn stop_replies_before_an_in_flight_request_finishes_and_then_removes_the_socket
     let mut response = String::new();
     BufReader::new(in_flight).read_line(&mut response).unwrap();
     let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-    assert_eq!(response["Results"].as_array().unwrap().len(), 1);
+    assert_eq!(response["Results"]["results"].as_array().unwrap().len(), 1);
+    assert!(response["Results"]["timing"].is_null());
     server.wait_for_exit();
     assert!(!path.exists());
 }

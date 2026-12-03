@@ -105,7 +105,10 @@ fn prepare_text(
 ) -> Result<NormalizedEmbedding, VisionGrepError> {
     match &index {
         Some(index) => {
-            if let Some(embedding) = index.query_embedding(text)? {
+            let lookup_started = timing.start();
+            let cached = index.query_embedding(text)?;
+            timing.record(Phase::QueryCacheLookup, lookup_started);
+            if let Some(embedding) = cached {
                 timing.set_query_cache_state(CacheState::Hit);
                 return Ok(embedding);
             }
@@ -118,9 +121,9 @@ fn prepare_text(
         embed_text(text, session, timing)
     })?;
     if let Some(index) = index {
-        let writes_started = timing.start();
+        let write_started = timing.start();
         index.upsert_query_embedding(text, &embedding)?;
-        timing.record(Phase::DatabaseWrites, writes_started);
+        timing.record(Phase::QueryCacheWrite, write_started);
     }
     Ok(embedding)
 }

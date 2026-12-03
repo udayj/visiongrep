@@ -11,6 +11,7 @@ use crate::error::VisionGrepError;
 use crate::index::{IndexLocation, IngestEvent, SearchRoot};
 use crate::model::ArtifactEvent;
 use crate::ranking::SimilarityThreshold;
+use crate::timing::ServedTiming;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +22,8 @@ pub(super) enum Request {
         top: NonZeroUsize,
         threshold: SimilarityThreshold,
         reindex: bool,
+        /// Asks the server to measure the search and return its phases with the results.
+        timing: bool,
     },
     Index(Target),
     Stop,
@@ -76,7 +79,11 @@ impl From<ResolvedQuery<'_>> for Query {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Response {
     Event(Event),
-    Results(Vec<ResultItem>),
+    Results {
+        results: Vec<ResultItem>,
+        /// Present only when the request asked for timing.
+        timing: Option<ServedTiming>,
+    },
     Indexed(usize),
     Stopped,
     Error(String),
@@ -144,9 +151,12 @@ pub(super) fn write_line(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::*;
+    use crate::timing::{CacheState, ModelSessionStates, Phase, SessionState, TimingRecorder};
 
     #[test]
     fn search_parameters_use_json_numbers_and_reject_out_of_range_values() {
@@ -157,16 +167,63 @@ mod tests {
                 "top": 5,
                 "threshold": -1.0,
                 "reindex": false,
+                "timing": true,
             }
         });
         let request: Request = serde_json::from_value(valid.clone()).unwrap();
         assert_eq!(serde_json::to_value(request).unwrap(), valid);
 
-        for (field, value) in [("top", json!(0)), ("threshold", json!(1.01))] {
+        for (field, value) in [
+            ("top", json!(0)),
+            ("threshold", json!(1.01)),
+            ("timing", json!("yes")),
+        ] {
             let mut invalid = valid.clone();
             invalid["Search"][field] = value;
             assert!(serde_json::from_value::<Request>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn served_timing_round_trips_in_a_results_response() {
+        let mut timing = TimingRecorder::new(true, crate::model::timing_metadata());
+        timing.record_duration(Phase::TextInference, Some(Duration::from_millis(25)));
+        timing.set_query_cache_state(CacheState::Miss);
+        timing.set_model_sessions(ModelSessionStates {
+            text: SessionState::Loaded,
+            vision: SessionState::Unloaded,
+        });
+        let response = Response::Results {
+            results: vec![ResultItem {
+                path: b"a.png".to_vec(),
+                score: 0.5,
+            }],
+            timing: timing.into_served(),
+        };
+        let sent = serde_json::to_value(&response).unwrap();
+        let timing = &sent["Results"]["timing"];
+        assert_eq!(
+            timing["phases"]["text_inference"],
+            json!({"elapsed": {"secs": 0, "nanos": 25_000_000}, "invocations": 1})
+        );
+        assert_eq!(timing["query_cache_state"], "miss");
+        assert_eq!(timing["model_sessions"]["text"], "loaded");
+
+        let received: Response = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(serde_json::to_value(received).unwrap(), sent);
+    }
+
+    #[test]
+    fn untimed_results_carry_no_timing() {
+        let timing = TimingRecorder::new(false, crate::model::timing_metadata());
+        let response = Response::Results {
+            results: Vec::new(),
+            timing: timing.into_served(),
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({"Results": {"results": [], "timing": null}})
+        );
     }
 
     #[test]

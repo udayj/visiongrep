@@ -620,8 +620,9 @@ fn ingestion_persists_images_on_both_sides_of_the_database_batch_boundary() {
     search.assert_paths(&[first, last]);
     search.assert_inference(2, 1);
     assert_eq!(search.invocations("vision_inference"), 2);
-    // Two image transactions plus the text query cache write.
-    assert_eq!(search.invocations("database_writes"), 3);
+    // Two image transactions; the text query cache write is timed separately.
+    assert_eq!(search.invocations("database_writes"), 2);
+    assert_eq!(search.invocations("query_cache_write"), 1);
     let persisted = indexed_images(&fixture.index());
     assert_eq!(persisted.len(), 2);
     assert_eq!(persisted[0].path, b"000.png");

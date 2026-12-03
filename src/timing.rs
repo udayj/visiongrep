@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::VisionGrepError;
 
@@ -23,16 +23,25 @@ impl TimingDestination {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
+    /// Connecting to the shared server, including starting it when no server is listening.
+    ServerConnection,
+    /// Client round trip not spent handling the request on the server: request and response
+    /// encoding, socket transfer, and server-side request decoding.
+    SocketTransport,
     PathValidationCanonicalization,
     RecursiveDiscoveryMetadata,
+    /// Waiting for the per-index file lock that serializes requests on one index.
+    IndexLockWait,
     IndexOpenSchemaInitialization,
     StaleEntryReconciliation,
     ChangedMissingImageDetection,
     ArtifactValidation,
     ArtifactDownload,
+    /// Waiting for a model session held by a concurrent request or the server's preload.
+    ModelLockWait,
     ModelSessionConstruction,
     ImageDecoding,
     ImagePreprocessing,
@@ -40,13 +49,19 @@ pub(crate) enum Phase {
     DatabaseWrites,
     TextTokenization,
     TextInference,
+    QueryCacheLookup,
+    QueryCacheWrite,
     CachedVectorLoadingDeserialization,
     SimilarityScoring,
     TopKSelection,
+    /// Replacing the active index with a database rebuilt by `--reindex`.
+    IndexInstallation,
+    /// Closing the index after a search, which checkpoints its write-ahead log.
+    IndexClose,
     OutputSerialization,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CacheState {
     NotApplicable,
@@ -55,6 +70,36 @@ pub(crate) enum CacheState {
     Miss,
     Changed,
     Reindexed,
+}
+
+/// Which process ran the search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ExecutionMode {
+    InProcess,
+    SharedServer,
+}
+
+/// A model session's state when a search started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionState {
+    Unloaded,
+    Loaded,
+    /// Another request or the server's startup preload held the session.
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ModelSessionStates {
+    pub(crate) text: SessionState,
+    pub(crate) vision: SessionState,
+}
+
+#[derive(Debug, Serialize)]
+struct ExecutionMetadata {
+    mode: ExecutionMode,
+    model_sessions: ModelSessionStates,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,10 +113,21 @@ pub(crate) struct ModelMetadata {
     pub(crate) tokenizer_sha256: &'static str,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct PhaseMeasurement {
     elapsed: Duration,
     invocations: u64,
+}
+
+/// Measurements taken by the shared server for one search, merged into the client's report.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ServedTiming {
+    phases: BTreeMap<Phase, PhaseMeasurement>,
+    wall: Duration,
+    corpus_size: usize,
+    query_cache_state: CacheState,
+    index_cache_state: CacheState,
+    model_sessions: ModelSessionStates,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +151,7 @@ struct EnvironmentMetadata {
     corpus_size: usize,
     query_cache_state: CacheState,
     index_cache_state: CacheState,
+    execution: ExecutionMetadata,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,7 +185,9 @@ impl TimingRecorder {
                 os: std::env::consts::OS,
                 architecture: std::env::consts::ARCH,
                 logical_cpu_count: std::thread::available_parallelism().ok().map(usize::from),
-                total_memory_bytes: total_memory_bytes(),
+                // Read when the report is written: on macOS it spawns `sysctl`, which would
+                // otherwise count toward the measured wall time.
+                total_memory_bytes: None,
                 onnx_runtime_version: "1.24.2",
                 execution_provider: "cpu",
                 build_profile: if cfg!(debug_assertions) {
@@ -139,6 +198,13 @@ impl TimingRecorder {
                 corpus_size: 0,
                 query_cache_state: CacheState::NotApplicable,
                 index_cache_state: CacheState::NotApplicable,
+                execution: ExecutionMetadata {
+                    mode: ExecutionMode::InProcess,
+                    model_sessions: ModelSessionStates {
+                        text: SessionState::Unloaded,
+                        vision: SessionState::Unloaded,
+                    },
+                },
             },
         }
     }
@@ -170,6 +236,49 @@ impl TimingRecorder {
         let measurement = self.phases.entry(phase).or_default();
         measurement.elapsed += elapsed;
         measurement.invocations += 1;
+    }
+
+    pub(crate) fn set_model_sessions(&mut self, model_sessions: ModelSessionStates) {
+        self.environment.execution.model_sessions = model_sessions;
+    }
+
+    /// Returns what this recorder measured so a client can report it, or `None` when disabled.
+    pub(crate) fn into_served(self) -> Option<ServedTiming> {
+        self.enabled.then(|| ServedTiming {
+            phases: self.phases,
+            wall: self.wall_started.elapsed(),
+            corpus_size: self.environment.corpus_size,
+            query_cache_state: self.environment.query_cache_state,
+            index_cache_state: self.environment.index_cache_state,
+            model_sessions: self.environment.execution.model_sessions,
+        })
+    }
+
+    /// Adds a search served by the shared server.
+    ///
+    /// `round_trip` is the client's wait for the reply; the part the server did not spend
+    /// handling the request is reported as socket transport.
+    pub(crate) fn merge_served(&mut self, served: ServedTiming, round_trip: Duration) {
+        if !self.enabled {
+            return;
+        }
+        for (phase, served) in served.phases {
+            // Saturate so a malformed reply cannot panic the client.
+            let measurement = self.phases.entry(phase).or_default();
+            measurement.elapsed = measurement.elapsed.saturating_add(served.elapsed);
+            measurement.invocations = measurement.invocations.saturating_add(served.invocations);
+        }
+        self.record_duration(
+            Phase::SocketTransport,
+            Some(round_trip.saturating_sub(served.wall)),
+        );
+        self.environment.corpus_size = served.corpus_size;
+        self.environment.query_cache_state = served.query_cache_state;
+        self.environment.index_cache_state = served.index_cache_state;
+        self.environment.execution = ExecutionMetadata {
+            mode: ExecutionMode::SharedServer,
+            model_sessions: served.model_sessions,
+        };
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -246,13 +355,17 @@ impl TimingRecorder {
                 os: self.environment.os,
                 architecture: self.environment.architecture,
                 logical_cpu_count: self.environment.logical_cpu_count,
-                total_memory_bytes: self.environment.total_memory_bytes,
+                total_memory_bytes: total_memory_bytes(),
                 onnx_runtime_version: self.environment.onnx_runtime_version,
                 execution_provider: self.environment.execution_provider,
                 build_profile: self.environment.build_profile,
                 corpus_size: self.environment.corpus_size,
                 query_cache_state: self.environment.query_cache_state,
                 index_cache_state: self.environment.index_cache_state,
+                execution: ExecutionMetadata {
+                    mode: self.environment.execution.mode,
+                    model_sessions: self.environment.execution.model_sessions,
+                },
             },
             phases,
             total_wall_ms: milliseconds(
@@ -361,5 +474,64 @@ mod tests {
         assert_eq!(report["environment"]["corpus_size"], 42);
         assert_eq!(report["environment"]["query_cache_state"], "hit");
         assert_eq!(report["phases"][0]["phase"], "similarity_scoring");
+        assert_eq!(report["environment"]["execution"]["mode"], "in_process");
+    }
+
+    #[test]
+    fn served_timing_is_reported_as_a_shared_server_search() {
+        let mut server = TimingRecorder::new(true, model_metadata());
+        server.record_duration(Phase::TextInference, Some(Duration::from_millis(25)));
+        server.set_corpus_size(7);
+        server.set_query_cache_state(CacheState::Miss);
+        server.set_model_sessions(ModelSessionStates {
+            text: SessionState::Loaded,
+            vision: SessionState::Busy,
+        });
+        let served = server.into_served().unwrap();
+        let server_wall = served.wall;
+
+        let mut client = TimingRecorder::new(true, model_metadata());
+        client.record_duration(Phase::PathValidationCanonicalization, Some(Duration::ZERO));
+        client.merge_served(served, server_wall + Duration::from_millis(2));
+        client.finish();
+        let mut output = Vec::new();
+        client.write_to(&mut output).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+
+        assert_eq!(report["environment"]["corpus_size"], 7);
+        assert_eq!(report["environment"]["query_cache_state"], "miss");
+        assert_eq!(
+            report["environment"]["execution"],
+            serde_json::json!({
+                "mode": "shared_server",
+                "model_sessions": {"text": "loaded", "vision": "busy"},
+            })
+        );
+        let phases = report["phases"].as_array().unwrap();
+        let phase = |name: &str| {
+            phases
+                .iter()
+                .find(|phase| phase["phase"] == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert_eq!(phase("text_inference")["elapsed_ms"], 25.0);
+        assert_eq!(phase("path_validation_canonicalization")["invocations"], 1);
+        assert_eq!(phase("socket_transport")["elapsed_ms"], 2.0);
+    }
+
+    #[test]
+    fn disabled_recorders_neither_serve_nor_merge_timing() {
+        assert!(
+            TimingRecorder::disabled(model_metadata())
+                .into_served()
+                .is_none()
+        );
+
+        let served = TimingRecorder::new(true, model_metadata())
+            .into_served()
+            .unwrap();
+        let mut client = TimingRecorder::disabled(model_metadata());
+        client.merge_served(served, Duration::ZERO);
+        assert_eq!(client.phase_invocations(Phase::SocketTransport), 0);
     }
 }
