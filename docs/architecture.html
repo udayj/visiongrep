@@ -432,7 +432,7 @@ const N = [
   { id: "pillow", L: "emb", x: E, y: 490, w: 190, h: 80, t: "pillow_resize.rs", s: ["Pillow bicubic port", "22-bit fixed point"], file: "src/pillow_resize.rs", algo: "algo-crop",
     what: "A faithful port of Pillow 12.3.0's Resample.c so embeddings match OpenCLIP's Python reference to within float noise.",
     rows: [["Method", "Separable passes, horizontal then vertical; support 2.0; integer coefficients with 22 precision bits and half-up rounding"], ["Why", "The image crate's filters differ slightly, which shifts scores against golden vectors"]] },
-  { id: "hf", L: "ext", x: E, y: 650, w: 190, h: 90, dashed: true, t: "Hugging Face", s: ["pinned revisions", "~375 MB once"],
+  { id: "hf", L: "ext", x: E, y: 650, w: 190, h: 90, dashed: true, t: "Hugging Face", s: ["pinned revisions", "~265 MB once"],
     what: "Where the three artifacts are fetched on first use, over rustls HTTPS (reqwest blocking). After that VisionGrep works offline.",
     rows: [["Repos", "udayjjw/visiongrep (INT8 vision and text), laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K (tokenizer)"]] },
 ];
@@ -698,7 +698,7 @@ function renderIntro() {
   <dl>
     <dt>The shape of it</dt><dd>A thin CLI hands off to a shared background server. One orchestration layer drives the SQLite index, lazy CLIP sessions and a ranker. Each search re-discovers the folder and embeds only what changed.</dd>
     <dt>Fastest path</dt><dd>A repeated text query on a warm server loads no model: the query vector comes from SQLite and ranking is a pass of dot products. It takes a few milliseconds.</dd>
-    <dt>Slowest path</dt><dd>The first run: about 375 MB of downloads, graph optimization, then 8-image vision batches.</dd>
+    <dt>Slowest path</dt><dd>The first run: about 265 MB of downloads, graph optimization, then 8-image vision batches.</dd>
   </dl>
   <p class="hint" style="margin-top:12px">Tip: click a layer in the legend to focus it.</p>`;
 }

@@ -204,7 +204,7 @@ fn assert_status(output: &Output, expected: i32) {
 }
 
 #[test]
-#[ignore = "downloads the pinned models (about 375 MB); requires network access"]
+#[ignore = "downloads the pinned models (about 265 MB); requires network access"]
 fn text_query_without_index_or_models_downloads_and_caches_artifacts() {
     let fixture = Fixture::with_images();
     assert!(!fixture.index().exists());

@@ -92,7 +92,7 @@ terminal, progress is reported as `Indexed N/TOTAL images` lines instead of a pr
 ## Use with AI agents
 
 Coding agents with a shell, such as Claude Code or Codex, can call `visiongrep` directly. The
-first use of a folder is the slow part: it downloads about 375 MB of models and embeds every image,
+first use of a folder is the slow part: it downloads about 265 MB of models and embeds every image,
 which can take minutes for a few thousand photos and exceed an agent's command timeout. Run
 `visiongrep index DIR` once yourself before handing the folder to an agent, or let the agent run
 it with a long timeout. After that, a new query takes well under a second and a repeated query

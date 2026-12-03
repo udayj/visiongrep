@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       include_download_test:
-        description: Test a text search with no index or model cache (downloads about 375 MB)
+        description: Test a text search with no index or model cache (downloads about 265 MB)
         type: boolean
         default: true
 
