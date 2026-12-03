@@ -3,9 +3,9 @@ set -eu
 
 # Use the application downloader and pinned verification rules, once before running tests.
 # Existing models are reused in XDG_CACHE_HOME, or ~/.cache when it is unset.
-test_binary=${1:-target/release/visiongrep}
+test_binary=${1:-target/debug/visiongrep}
 if [ ! -x "$test_binary" ]; then
-    echo "Build visiongrep first with cargo build --release, or pass a built binary path." >&2
+    echo "Build visiongrep first with cargo build, or pass a built binary path." >&2
     exit 2
 fi
 model_setup_dir=$(mktemp -d)

@@ -14,7 +14,7 @@ are reused; the older `clip_*.onnx` models are not compatible substitutes.
 Prepare models once, then run the regular suite:
 
 ```sh
-cargo build --release
+cargo build
 sh scripts/prepare-test-models.sh
 cargo test --workspace -- --test-threads=1
 ```

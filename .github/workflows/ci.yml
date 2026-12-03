@@ -3,6 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'benchmarks/**'
+      - 'LICENSE'
+      - 'third_party/**'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -20,14 +30,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # Caching is configured explicitly by the next step.
+          cache: false
+      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo build --release
+      # Tests build debug anyway; a release (LTO) build would be a second full compile.
+      - run: cargo build
       - uses: actions/cache@v4
         with:
           path: ${{ env.XDG_CACHE_HOME }}/visiongrep/models
           key: e2e-models-${{ hashFiles('src/model/artifacts.rs') }}
       - name: Prepare shared models once before running tests
-        run: sh scripts/prepare-test-models.sh
+        run: sh scripts/prepare-test-models.sh target/debug/visiongrep
       - name: Run unit, model correctness, and CLI end-to-end tests
         run: cargo test --workspace --all-targets -- --test-threads=1
