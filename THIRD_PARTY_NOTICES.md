@@ -7,9 +7,10 @@ VisionGrep downloads pinned ONNX format conversions of
 a ViT-B/32 model trained by Mehdi Cherti on DataComp-1B using OpenCLIP. The
 upstream model is pinned at revision
 `4afec35ffe57a943d569ff7ee888061830164da8`, and its model card declares the
-model under the MIT license. The ONNX artifacts are pinned conversions from
-the rclip model repository at revision
-`17b9d07433aad73f70d338d8a1c7a4cef83887e0`. The OpenCLIP copyright and
+model under the MIT license. The vision model is quantized from the rclip model
+repository's conversion at revision `17b9d07433aad73f70d338d8a1c7a4cef83887e0`;
+the text model is exported from the upstream OpenCLIP weights and quantized. The
+OpenCLIP copyright and
 permission notice is reproduced in
 [`third_party/OPENCLIP_LICENSE.txt`](third_party/OPENCLIP_LICENSE.txt).
 

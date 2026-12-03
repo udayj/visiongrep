@@ -14,22 +14,21 @@ use crate::timing::{ModelMetadata, Phase, TimingRecorder};
 
 const VERIFIED_MANIFEST_VERSION: u32 = 1;
 const VERIFIED_MANIFEST_SUFFIX: &str = ".verified.json";
-const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-dynamic-int8-v1";
+const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-text-dynamic-int8-v1";
 const IMAGE_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=eb7afd0e67f255f36008bbd4b05cfcaeb47504f0;sha256=f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe;quant=dynamic-int8-v1;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization";
-const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=17b9d07433aad73f70d338d8a1c7a4cef83887e0;sha256=ee267cd64f0f77362670ae0140476ed51ee8c5a761d41636e09997f2fdddcacc;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-pad-0";
+const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=464939d43cb34b53be3414f1157599e3986a9a31;sha256=78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74;quant=dynamic-int8-v1;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-trim-eot";
 const OPENCLIP_MODEL_REVISION: &str = "4afec35ffe57a943d569ff7ee888061830164da8";
-const RCLIP_MODEL_REVISION: &str = "17b9d07433aad73f70d338d8a1c7a4cef83887e0";
 const VISION_MODEL_REVISION: &str = "eb7afd0e67f255f36008bbd4b05cfcaeb47504f0";
-const TEXT_MODEL_REVISION: &str = RCLIP_MODEL_REVISION;
+const TEXT_MODEL_REVISION: &str = "464939d43cb34b53be3414f1157599e3986a9a31";
 const TOKENIZER_REVISION: &str = OPENCLIP_MODEL_REVISION;
 
 pub(super) const VISION_MODEL_SHA256: &str =
     "f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe";
 pub(super) const TEXT_MODEL_SHA256: &str =
-    "ee267cd64f0f77362670ae0140476ed51ee8c5a761d41636e09997f2fdddcacc";
+    "78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74";
 const TOKENIZER_SHA256: &str = "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85";
 const VISION_MODEL_SIZE: u64 = 118_843_779;
-const TEXT_MODEL_SIZE: u64 = 254_344_274;
+const TEXT_MODEL_SIZE: u64 = 141_420_347;
 const TOKENIZER_SIZE: u64 = 2_224_081;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,9 +68,9 @@ const VISION_MODEL: ArtifactSpec = ArtifactSpec {
 };
 const TEXT_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP text model",
-    repository: "yurijmikhalevich/rclip-models",
+    repository: "udayjjw/visiongrep",
     revision: TEXT_MODEL_REVISION,
-    file: "ViT-B-32-256-datacomp_s34b_b86k/textual.onnx",
+    file: "textual-dynamic-int8-full.onnx",
     sha256: TEXT_MODEL_SHA256,
     size: TEXT_MODEL_SIZE,
 };
@@ -111,7 +110,7 @@ impl ModelPaths {
     pub(super) fn in_dir(model_dir: &Path) -> Self {
         Self {
             vision_model: model_dir.join("datacomp_vision_int8.onnx"),
-            text_model: model_dir.join("datacomp_text.onnx"),
+            text_model: model_dir.join("datacomp_text_int8.onnx"),
             tokenizer: model_dir.join("datacomp_tokenizer.json"),
         }
     }
@@ -536,7 +535,7 @@ mod tests {
             ),
             (
                 TEXT_MODEL,
-                "https://huggingface.co/yurijmikhalevich/rclip-models/resolve/17b9d07433aad73f70d338d8a1c7a4cef83887e0/ViT-B-32-256-datacomp_s34b_b86k/textual.onnx",
+                "https://huggingface.co/udayjjw/visiongrep/resolve/464939d43cb34b53be3414f1157599e3986a9a31/textual-dynamic-int8-full.onnx",
             ),
             (
                 TOKENIZER,
@@ -556,7 +555,7 @@ mod tests {
             VISION_MODEL.revision, VISION_MODEL.sha256,
         );
         let query = format!(
-            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};tokenizer_sha256={};tokens=openclip-77-pad-0",
+            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};quant=dynamic-int8-v1;tokenizer_sha256={};tokens=openclip-77-trim-eot",
             TEXT_MODEL.revision, TEXT_MODEL.sha256, TOKENIZER.sha256,
         );
 

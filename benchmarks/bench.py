@@ -9,7 +9,6 @@ import os
 import platform
 import random
 import shutil
-import socket
 import sqlite3
 import statistics
 import subprocess
@@ -208,27 +207,9 @@ def restore_images(state):
         os.utime(path, ns=(stamp, stamp))
 
 
-def start_server(state):
-    cmd = [str(state['binary']), 'serve', '--socket', '--index-path', str(state['index']), str(state['images'])]
-    log = (state['root'] / 'server.log').open('wb')
-    child = subprocess.Popen(cmd, env=state['env'], stdout=log, stderr=log)
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
-        if child.poll() is not None:
-            log.close()
-            raise RuntimeError(f'server exited: {(state["root"] / "server.log").read_text()[-3000:]}')
-        for path in (state['root'] / 'cache/visiongrep/run').glob('*.sock'):
-            try:
-                with socket.socket(socket.AF_UNIX) as s:
-                    s.connect(str(path))
-                return child, log
-            except OSError:
-                pass
-        time.sleep(.1)
-    child.kill()
-    child.wait()
-    log.close()
-    raise RuntimeError('server did not become ready')
+def stop_server(state):
+    """Stops the shared server that searches with this state's cache directory auto-start."""
+    subprocess.run([str(state['binary']), 'server', 'stop'], env=state['env'], capture_output=True, check=True)
 
 
 def ram_bytes():
@@ -298,26 +279,15 @@ def compare(args):
             checkpoint(state)
             shutil.copyfile(state['index'], state['root'] / 'seed.db')
             state['stamps'] = {r['file_name']: (state['images'] / r['file_name']).stat().st_mtime_ns for r in rows}
-        for scenario in scenarios:
-            if scenario == 'server_novel_text':
-                help_results = [
-                    subprocess.run([str(binary), 'serve', '--help'], capture_output=True)
-                    for binary in dict.fromkeys(binaries)
-                ]
-                supported = all(
-                    result.returncode == 0 and b'--socket' in result.stdout
-                    for result in help_results
-                )
-                if not supported:
-                    print('server_novel_text skipped: serve --socket is unavailable', file=sys.stderr)
-                    continue
-            print(f'running {scenario}...', file=sys.stderr, flush=True)
-            servers = []
-            try:
+        try:
+            for scenario in scenarios:
+                print(f'running {scenario}...', file=sys.stderr, flush=True)
                 for state in states:
-                    reset(state, scenario)
                     if scenario == 'server_novel_text':
-                        servers.append(start_server(state))
+                        # Every search auto-starts the shared server; restart it so this scenario
+                        # measures a warm server that has only seen its own warmup query.
+                        stop_server(state)
+                    reset(state, scenario)
                     run(state, query='warmup ' + TEXT, image=state['external'] if scenario == 'external_image' else None)
                 samples = [[], []]
                 for n in range(args.samples):
@@ -326,23 +296,17 @@ def compare(args):
                         if scenario != 'server_novel_text':
                             reset(state, scenario)
                         query = f'{TEXT} novel {n}' if scenario in ('novel_text', 'server_novel_text') else TEXT
-                        if servers and servers[i][0].poll() is not None:
-                            raise RuntimeError('benchmark server exited before the sample')
                         result = run(state, query=query, image=state['external'] if scenario == 'external_image' else None)
-                        if servers and servers[i][0].poll() is not None:
-                            raise RuntimeError('benchmark server exited during the sample')
                         samples[i].append(result)
                         if scenario == 'changed_1pct':
                             restore_images(state)
                     difference = output_difference(samples[0][-1]['results'], samples[1][-1]['results'])
                     if difference:
                         differences.append(f'{scenario} sample {n + 1}: {difference}')
-            finally:
-                for child, log in servers:
-                    child.terminate()
-                    child.wait()
-                    log.close()
-            report['scenarios'][scenario] = {'reference': samples[0], 'candidate': samples[1]}
+                report['scenarios'][scenario] = {'reference': samples[0], 'candidate': samples[1]}
+        finally:
+            for state in states:
+                stop_server(state)
     CACHE.joinpath('runs').mkdir(parents=True, exist_ok=True)
     name = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + f'-{shas[0][:12]}-{shas[1][:12]}.json'
     path = CACHE / 'runs' / name

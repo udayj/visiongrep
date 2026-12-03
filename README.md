@@ -37,15 +37,16 @@ or empty. Once the required models are cached, searches can run offline. An imag
 the query image itself from results.
 
 The DataComp CLIP vision model uses dynamic INT8 quantization, with the final projection and first
-transformer block kept in FP32. The vision model is about 119 MB (down from 352 MB); the FP32 text
-model and tokenizer add about 257 MB. Changing the vision model causes existing indexes to re-embed
-images once on their next use.
+transformer block kept in FP32. The text model is also dynamically quantized to INT8 and runs only
+on a query's tokens rather than a fixed 77. The vision model is about 119 MB (down from 352 MB);
+the text model and tokenizer add about 144 MB. Changing the vision model causes existing indexes to
+re-embed images once on their next use; changing the text model re-embeds cached queries.
 
 On first use, VisionGrep also saves an optimized ONNX graph under `models/optimized/` for each
 model it loads. Later processes reuse compatible graphs to reduce model startup work. The vision
 and text graphs are cached separately; the tokenizer is unchanged. The first use still pays the
 optimization and save cost. On Apple Silicon, the optimized vision and text graphs measured about
-119 MB and 254 MB respectively, adding about 373 MB of disk usage; sizes can vary by platform.
+119 MB and 140 MB respectively, adding about 259 MB of disk usage; sizes can vary by platform.
 Already-running services reuse their loaded sessions.
 
 Optimized graphs are tied to the source model, ONNX Runtime build and local hardware configuration.
@@ -91,7 +92,7 @@ terminal, progress is reported as `Indexed N/TOTAL images` lines instead of a pr
 ## Use with AI agents
 
 Coding agents with a shell, such as Claude Code or Codex, can call `visiongrep` directly. The
-first use of a folder is the slow part: it downloads about 375 MB of models and embeds every image,
+first use of a folder is the slow part: it downloads about 265 MB of models and embeds every image,
 which can take minutes for a few thousand photos and exceed an agent's command timeout. Run
 `visiongrep index DIR` once yourself before handing the folder to an agent, or let the agent run
 it with a long timeout. After that, a new query takes well under a second and a repeated query

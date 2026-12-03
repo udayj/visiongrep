@@ -64,3 +64,24 @@ aws ec2 terminate-instances --instance-ids INSTANCE_ID --region REGION
 The operator needs EC2 run, describe and terminate permissions; `iam:PassRole`
 for the worker profile and Scheduler role; Scheduler create and list; and S3
 read access to the bucket's `runs/` prefix.
+
+## Text encoder
+
+VisionGrep's text model is a dynamic-sequence export of the OpenCLIP text tower, dynamically
+quantized to INT8. `model_contract/export_text.py` exports the tower with a dynamic sequence length
+and checks it against OpenCLIP, the FP32 77-token rclip ONNX model and the golden vectors.
+`model_contract/quantize_text.py` quantizes the export, and `model_contract/evaluate_text.py`
+compares COCO val2017 text-to-image recall of text models against the shipped INT8 vision model.
+These scripts need the pinned versions listed at the top of each file in an isolated virtual
+environment.
+
+`model_contract/bench_text_variants.py` compares the text query path of two or more binaries,
+each with its own pinned text model: warm-server `text_inference` and total time from `--timing`,
+one-shot time and peak memory, and shared-server memory. Run `bench.py prepare` first. To try a
+text model that is not pinned yet, build a binary whose `TEXT_MODEL` manifest entry names it and
+add the file to `artifacts.json`.
+
+```sh
+python3 benchmarks/model_contract/bench_text_variants.py \
+    --variant before /path/to/old/visiongrep --variant after target/release/visiongrep
+```

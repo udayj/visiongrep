@@ -157,7 +157,7 @@ impl Fixture {
             &fixture.cache,
             &[
                 "datacomp_vision_int8.onnx",
-                "datacomp_text.onnx",
+                "datacomp_text_int8.onnx",
                 "datacomp_tokenizer.json",
             ],
         );
