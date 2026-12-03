@@ -64,3 +64,24 @@ aws ec2 terminate-instances --instance-ids INSTANCE_ID --region REGION
 The operator needs EC2 run, describe and terminate permissions; `iam:PassRole`
 for the worker profile and Scheduler role; Scheduler create and list; and S3
 read access to the bucket's `runs/` prefix.
+
+## Text encoder candidates
+
+`model_contract/export_text.py` exports the pinned OpenCLIP text tower with a dynamic sequence
+length and checks it against OpenCLIP, the pinned 77-token ONNX model and the golden vectors.
+`model_contract/quantize_text.py` quantizes an export to dynamic INT8, and
+`model_contract/evaluate_text.py` compares COCO val2017 text-to-image recall for text variants
+against the shipped INT8 vision model. These scripts need the pinned versions listed at the top of
+each file in an isolated virtual environment.
+
+A release build loads a local text model instead of the pinned download when
+`VISIONGREP_DEV_TEXT_MODEL` names it. This is for development only: the file is not checksummed,
+its size and modification time identify it in the query cache, and `--timing` still reports the
+pinned text model. The model's input shape decides the token sequence: `[batch, 77]` is padded to
+77 tokens, `[batch, dynamic]` receives the tokens up to end-of-text. Compare candidates end to end
+with:
+
+```sh
+python3 benchmarks/model_contract/bench_text_variants.py --binary target/release/visiongrep \
+    --variant fp32-77 pinned --variant candidate /path/to/text.onnx
+```

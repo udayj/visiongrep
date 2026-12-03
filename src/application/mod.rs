@@ -219,7 +219,7 @@ pub(crate) fn prepare_index(
     let mut index = ImageIndex::open(
         &location,
         root.filesystem_path(),
-        embedding_contract(),
+        embedding_contract()?,
         || {
             on_event(SearchEvent::WaitingForIndex);
         },
@@ -254,7 +254,7 @@ fn search_cached(
     let mut index = ImageIndex::open(
         location,
         root.filesystem_path(),
-        embedding_contract(),
+        embedding_contract()?,
         || {
             on_event(SearchEvent::WaitingForIndex);
         },
@@ -263,7 +263,7 @@ fn search_cached(
     let files = discover(root, timing)?;
     if options.cache_mode == CacheMode::Reindex {
         let started = timing.start();
-        let mut staged = index.stage(root.filesystem_path(), embedding_contract())?;
+        let mut staged = index.stage(root.filesystem_path(), embedding_contract()?)?;
         timing.record(Phase::IndexOpenSchemaInitialization, started);
         if !files.is_empty() {
             ingest_into_index(
@@ -394,7 +394,7 @@ mod tests {
         ImageIndex::open(
             &location,
             &canonical_root,
-            embedding_contract(),
+            embedding_contract().unwrap(),
             || {},
             &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
@@ -470,7 +470,7 @@ mod tests {
         let index = ImageIndex::open(
             &location,
             &directory.path().canonicalize().unwrap(),
-            embedding_contract(),
+            embedding_contract().unwrap(),
             || {},
             &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
@@ -557,7 +557,7 @@ mod tests {
                 let index = ImageIndex::open(
                     &location,
                     &root.path().canonicalize().unwrap(),
-                    embedding_contract(),
+                    embedding_contract().unwrap(),
                     || {},
                     &mut TimingRecorder::disabled(crate::model::timing_metadata()),
                 )
@@ -576,7 +576,7 @@ mod tests {
         let mut index = ImageIndex::open(
             &location,
             &directory.path().canonicalize().unwrap(),
-            embedding_contract(),
+            embedding_contract().unwrap(),
             || {},
             &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
