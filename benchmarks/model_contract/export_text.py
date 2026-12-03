@@ -7,7 +7,7 @@ selects the highest token ID (the end-of-text token). Because the mask is causal
 the end-of-text token never attend to padding, so trimming the input just past that token leaves
 the embedding unchanged apart from floating-point noise.
 
-The script verifies the export against the OpenCLIP reference, the pinned 77-token rclip ONNX
+The script verifies the export against the OpenCLIP reference, the FP32 77-token rclip ONNX
 model, and the checked-in golden vectors at the full and trimmed lengths before writing it.
 """
 
@@ -127,7 +127,7 @@ def run(model: ort.InferenceSession, tokens: np.ndarray) -> np.ndarray:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openclip-weights", required=True, type=Path)
-    parser.add_argument("--textual-onnx", required=True, type=Path, help="pinned 77-token rclip model")
+    parser.add_argument("--textual-onnx", required=True, type=Path, help="FP32 77-token rclip model")
     parser.add_argument("--tokenizer", required=True, type=Path, help="pinned tokenizer.json")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()

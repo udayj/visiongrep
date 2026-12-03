@@ -27,7 +27,7 @@ const QUERY_CONTRACT_METADATA_KEY: &str = "query_embedding_contract";
 fn test_contract() -> EmbeddingContract {
     EmbeddingContract {
         image: "test-image-contract",
-        query: "test-query-contract".into(),
+        query: "test-query-contract",
     }
 }
 
@@ -1137,7 +1137,7 @@ mod tests {
             let mut index = ImageIndex::open(
                 &location,
                 directory.path(),
-                image_changed.clone(),
+                image_changed,
                 || {},
                 &mut disabled_timing(),
             )
@@ -1152,7 +1152,7 @@ mod tests {
 
         let query_changed = EmbeddingContract {
             image: image_changed.image,
-            query: "changed-query-contract".into(),
+            query: "changed-query-contract",
         };
         let index = ImageIndex::open(
             &location,

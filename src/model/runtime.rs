@@ -1,19 +1,18 @@
 use std::path::Path;
 use std::thread;
 
-use ndarray::{Array2, Array4};
+use ndarray::{Array1, Array2, Array4, Axis};
 use ort::session::Session;
-use ort::value::{TensorRef, ValueType};
+use ort::value::TensorRef;
 use tokenizers::TruncationParams;
 
-use super::artifacts::{ModelPaths, VISION_MODEL_SHA256};
+use super::artifacts::{ModelPaths, TEXT_MODEL_SHA256, VISION_MODEL_SHA256};
 use super::graph_cache;
 use crate::embedding::EMBEDDING_DIM;
 use crate::error::VisionGrepError;
 use crate::timing::{Phase, TimingRecorder};
 
 const TEXT_TOKENS: usize = 77;
-const PAD_TOKEN_ID: i64 = 0;
 
 pub(crate) struct VisionSession {
     session: Session,
@@ -22,44 +21,6 @@ pub(crate) struct VisionSession {
 pub(crate) struct TextSession {
     session: Session,
     tokenizer: tokenizers::Tokenizer,
-    sequence: SequenceLength,
-}
-
-/// The token sequence length a text model accepts, as declared by its input shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SequenceLength {
-    /// The model takes exactly the full context, padded with zeros after end-of-text.
-    Full,
-    /// The model takes the tokens up to and including end-of-text, without padding.
-    ///
-    /// The text tower's attention mask is causal, so tokens up to end-of-text never attend to
-    /// padding and dropping it leaves the pooled end-of-text embedding unchanged.
-    UpToEndOfText,
-}
-
-impl SequenceLength {
-    fn from_input_shape(shape: &[i64]) -> Result<Self, VisionGrepError> {
-        match shape {
-            [_, -1] => Ok(Self::UpToEndOfText),
-            [_, length] if usize::try_from(*length) == Ok(TEXT_TOKENS) => Ok(Self::Full),
-            _ => Err(VisionGrepError::UnsupportedTextModelInput {
-                actual: shape.to_vec(),
-            }),
-        }
-    }
-
-    /// Builds the model input from unpadded token IDs that end with end-of-text.
-    fn input_ids(self, ids: &[u32]) -> Array2<i64> {
-        let length = match self {
-            Self::Full => TEXT_TOKENS.max(ids.len()),
-            Self::UpToEndOfText => ids.len(),
-        };
-        let mut input = Array2::from_elem((1, length), PAD_TOKEN_ID);
-        for (slot, id) in input.iter_mut().zip(ids) {
-            *slot = i64::from(*id);
-        }
-        input
-    }
 }
 
 impl VisionSession {
@@ -100,35 +61,29 @@ impl TextSession {
         thread::scope(|scope| {
             let tokenizer = thread::Builder::new()
                 .spawn_scoped(scope, || tokenizers::Tokenizer::from_file(&paths.tokenizer))?;
-            let session = load_session(&paths.text_model, paths.text_source.cache_identity());
+            let session = load_session(&paths.text_model, TEXT_MODEL_SHA256);
             // Handle a tokenizer panic explicitly even when session construction failed.
             let tokenizer = tokenizer.join();
 
             let session = session?;
-            let sequence = text_sequence_length(&session)?;
             let tokenizer = tokenizer
                 .map_err(|_| VisionGrepError::TextModelLoadThreadPanicked)?
                 .map_err(|source| VisionGrepError::TokenizerLoad {
                     path: paths.tokenizer.clone(),
                     source,
                 })?;
-            Ok(Self {
-                session,
-                tokenizer,
-                sequence,
-            })
+            Ok(Self { session, tokenizer })
         })
     }
 
-    /// Tokenizes to the sequence length the model declares and performs one text inference.
+    /// Tokenizes up to the end-of-text token and performs one text inference.
     pub(crate) fn run(
         &mut self,
         query: &str,
         timing: &mut TimingRecorder,
     ) -> Result<Vec<f32>, VisionGrepError> {
         let tokenization_started = timing.start();
-        let ids = tokenize(query, &mut self.tokenizer)?;
-        let input_ids = self.sequence.input_ids(&ids);
+        let input_ids = input_ids(&tokenize(query, &mut self.tokenizer)?);
         timing.record(Phase::TextTokenization, tokenization_started);
         let input_ids = TensorRef::from_array_view(&input_ids)?;
         let inference_started = timing.start();
@@ -160,9 +115,17 @@ fn tokenize(
     Ok(encoding.get_ids().to_vec())
 }
 
+/// Builds the `[1, tokens]` model input. The text model takes a dynamic sequence length and
+/// pools at end-of-text; its attention mask is causal, so the tokens up to end-of-text never
+/// attend to the padding OpenCLIP adds after it, and leaving the padding out gives the same
+/// embedding.
+fn input_ids(ids: &[u32]) -> Array2<i64> {
+    Array1::from_iter(ids.iter().map(|id| i64::from(*id))).insert_axis(Axis(0))
+}
+
 fn configure_tokenizer(tokenizer: &mut tokenizers::Tokenizer) -> Result<(), tokenizers::Error> {
-    // Padding is added per model by `SequenceLength`. Truncation keeps the start and end tokens,
-    // so a long query still ends with end-of-text, which the model pools at as the highest ID.
+    // No padding: see `input_ids`. Truncation keeps the start and end tokens, so a long query
+    // still ends with end-of-text, which the model pools at as the highest token ID.
     tokenizer.with_padding(None);
     tokenizer
         .with_truncation(Some(TruncationParams {
@@ -170,17 +133,6 @@ fn configure_tokenizer(tokenizer: &mut tokenizers::Tokenizer) -> Result<(), toke
             ..TruncationParams::default()
         }))
         .map(|_| ())
-}
-
-fn text_sequence_length(session: &Session) -> Result<SequenceLength, VisionGrepError> {
-    let input = session
-        .inputs()
-        .first()
-        .ok_or(VisionGrepError::UnsupportedTextModelInput { actual: Vec::new() })?;
-    match input.dtype() {
-        ValueType::Tensor { shape, .. } => SequenceLength::from_input_shape(shape),
-        _ => Err(VisionGrepError::UnsupportedTextModelInput { actual: Vec::new() }),
-    }
 }
 
 fn extract_embeddings(
@@ -210,9 +162,9 @@ fn extract_embeddings(
 ///
 /// Session ownership stays with the typed vision or text wrapper so runtime resources are released
 /// through ordinary RAII and are never hidden in global state.
-fn load_session(path: &Path, model_identity: &str) -> Result<Session, VisionGrepError> {
+fn load_session(path: &Path, model_sha256: &str) -> Result<Session, VisionGrepError> {
     require_file(path)?;
-    graph_cache::load_session(path, model_identity)
+    graph_cache::load_session(path, model_sha256)
 }
 
 fn require_file(path: &Path) -> Result<(), VisionGrepError> {
@@ -272,6 +224,7 @@ mod tests {
             .collect()
     }
 
+    const TEXT_COSINE_TOLERANCE: f32 = 0.99;
     const START_OF_TEXT: u32 = 49406;
     const END_OF_TEXT: u32 = 49407;
 
@@ -291,42 +244,11 @@ mod tests {
     }
 
     #[test]
-    fn sequence_length_follows_the_declared_input_shape() {
-        let cases: [(&[i64], Option<SequenceLength>); 6] = [
-            (&[-1, -1], Some(SequenceLength::UpToEndOfText)),
-            (&[1, -1], Some(SequenceLength::UpToEndOfText)),
-            (&[-1, 77], Some(SequenceLength::Full)),
-            (&[1, 77], Some(SequenceLength::Full)),
-            (&[-1, 32], None),
-            (&[-1], None),
-        ];
-        for (shape, expected) in cases {
-            let actual = SequenceLength::from_input_shape(shape);
-            match expected {
-                Some(expected) => assert_eq!(actual.unwrap(), expected, "{shape:?}"),
-                None => assert!(
-                    matches!(
-                        actual,
-                        Err(VisionGrepError::UnsupportedTextModelInput { .. })
-                    ),
-                    "{shape:?}"
-                ),
-            }
-        }
-    }
+    fn input_ids_keep_tokens_up_to_end_of_text_without_padding() {
+        let input = input_ids(&[START_OF_TEXT, 320, 1929, END_OF_TEXT]);
 
-    #[test]
-    fn input_ids_pad_full_models_and_keep_end_of_text_inputs_unpadded() {
-        let ids = [START_OF_TEXT, 320, 1929, END_OF_TEXT];
-
-        let full = SequenceLength::Full.input_ids(&ids);
-        assert_eq!(full.shape(), [1, TEXT_TOKENS]);
-        assert_eq!(full.as_slice().unwrap()[..4], [49406, 320, 1929, 49407]);
-        assert!(full.iter().skip(4).all(|id| *id == PAD_TOKEN_ID));
-
-        let trimmed = SequenceLength::UpToEndOfText.input_ids(&ids);
-        assert_eq!(trimmed.shape(), [1, 4]);
-        assert_eq!(trimmed.as_slice().unwrap(), [49406, 320, 1929, 49407]);
+        assert_eq!(input.shape(), [1, 4]);
+        assert_eq!(input.as_slice().unwrap(), [49406, 320, 1929, 49407]);
     }
 
     #[test]
@@ -334,14 +256,7 @@ mod tests {
         let ids = tokenize("", &mut pinned_tokenizer()).unwrap();
 
         assert_eq!(ids, [START_OF_TEXT, END_OF_TEXT]);
-        assert_eq!(
-            SequenceLength::UpToEndOfText.input_ids(&ids).shape(),
-            [1, 2]
-        );
-        assert_eq!(
-            SequenceLength::Full.input_ids(&ids).shape(),
-            [1, TEXT_TOKENS]
-        );
+        assert_eq!(input_ids(&ids).shape(), [1, 2]);
     }
 
     #[test]
@@ -353,12 +268,7 @@ mod tests {
         assert_eq!(ids.len(), TEXT_TOKENS);
         assert_eq!(ids.first(), Some(&START_OF_TEXT));
         assert_eq!(ids.last(), Some(&END_OF_TEXT));
-        for sequence in [SequenceLength::Full, SequenceLength::UpToEndOfText] {
-            assert_eq!(
-                sequence.input_ids(&ids).as_slice().unwrap(),
-                ids.iter().map(|id| i64::from(*id)).collect::<Vec<_>>()
-            );
-        }
+        assert_eq!(input_ids(&ids).shape(), [1, TEXT_TOKENS]);
     }
 
     /// The current encoder declares a dynamic batch dimension, which is required before the
@@ -469,8 +379,13 @@ mod tests {
         for case in fixture.queries {
             let actual_tokens = tokenize(&case.query, &mut session.tokenizer).unwrap();
             assert_eq!(actual_tokens.last(), Some(&END_OF_TEXT));
-            let padded = SequenceLength::Full.input_ids(&actual_tokens);
-            assert_eq!(padded.into_raw_vec_and_offset().0, case.token_ids);
+            // The fixture stores OpenCLIP's padded IDs; the model receives them up to end-of-text.
+            let mut padded = actual_tokens
+                .iter()
+                .map(|id| i64::from(*id))
+                .collect::<Vec<_>>();
+            padded.resize(TEXT_TOKENS, 0);
+            assert_eq!(padded, case.token_ids);
             let actual =
                 crate::embedding::embed_text(&case.query, &mut session, &mut timing).unwrap();
             let expected = crate::embedding::NormalizedEmbedding::from_le_bytes(&decode_hex(
@@ -487,21 +402,19 @@ mod tests {
             report_maximum_error = report_maximum_error.max(maximum_error);
             report_minimum_cosine = report_minimum_cosine.min(cosine);
 
+            // The text model is dynamically quantized to INT8, so it cannot match the FP32
+            // reference bit for bit. Across all 25,014 COCO val2017 captions its embeddings have
+            // cosine 0.99954 on average and at least 0.99548 against the FP32 model, so 0.99
+            // leaves room for runtime differences while still catching a wrong model or input.
             assert!(
-                maximum_error <= 1e-4,
-                "query {:?} exceeded the reference tolerance: {maximum_error}",
-                case.query
-            );
-            assert!(
-                cosine >= 0.99999,
-                "query {:?} fell below the reference cosine: {cosine}",
+                cosine >= TEXT_COSINE_TOLERANCE,
+                "query {:?} fell below the reference cosine: {cosine}, max error {maximum_error}",
                 case.query
             );
         }
         println!(
             "{}",
             serde_json::json!({
-                "sequence_length": format!("{:?}", session.sequence),
                 "maximum_absolute_error": report_maximum_error,
                 "minimum_cosine": report_minimum_cosine,
                 "token_ids_exact": true,

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,10 +18,10 @@ const NORMALIZED_NORM_TOLERANCE: f32 = 1e-3;
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const CLIP_STD: [f32; 3] = [0.26862954, 0.261_302_6, 0.275_777_1];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct EmbeddingContract {
     pub(crate) image: &'static str,
-    pub(crate) query: Cow<'static, str>,
+    pub(crate) query: &'static str,
 }
 
 pub(crate) struct PreparedImage {

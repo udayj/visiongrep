@@ -235,12 +235,6 @@ pub(crate) enum VisionGrepError {
     #[error("model file missing: {path}")]
     ModelMissing { path: PathBuf },
 
-    #[error("development text model {path} has no usable modification time to identify it")]
-    DevelopmentTextModelUnidentifiable { path: PathBuf },
-
-    #[error("text model input shape {actual:?} is not [batch, 77] or [batch, dynamic]")]
-    UnsupportedTextModelInput { actual: Vec<i64> },
-
     #[error("ONNX Runtime error: {0}")]
     Inference(#[from] ort::Error),
 

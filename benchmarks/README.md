@@ -65,23 +65,23 @@ The operator needs EC2 run, describe and terminate permissions; `iam:PassRole`
 for the worker profile and Scheduler role; Scheduler create and list; and S3
 read access to the bucket's `runs/` prefix.
 
-## Text encoder candidates
+## Text encoder
 
-`model_contract/export_text.py` exports the pinned OpenCLIP text tower with a dynamic sequence
-length and checks it against OpenCLIP, the pinned 77-token ONNX model and the golden vectors.
-`model_contract/quantize_text.py` quantizes an export to dynamic INT8, and
-`model_contract/evaluate_text.py` compares COCO val2017 text-to-image recall for text variants
-against the shipped INT8 vision model. These scripts need the pinned versions listed at the top of
-each file in an isolated virtual environment.
+VisionGrep's text model is a dynamic-sequence export of the OpenCLIP text tower, dynamically
+quantized to INT8. `model_contract/export_text.py` exports the tower with a dynamic sequence length
+and checks it against OpenCLIP, the FP32 77-token rclip ONNX model and the golden vectors.
+`model_contract/quantize_text.py` quantizes the export, and `model_contract/evaluate_text.py`
+compares COCO val2017 text-to-image recall of text models against the shipped INT8 vision model.
+These scripts need the pinned versions listed at the top of each file in an isolated virtual
+environment.
 
-A release build loads a local text model instead of the pinned download when
-`VISIONGREP_DEV_TEXT_MODEL` names it. This is for development only: the file is not checksummed,
-its size and modification time identify it in the query cache, and `--timing` still reports the
-pinned text model. The model's input shape decides the token sequence: `[batch, 77]` is padded to
-77 tokens, `[batch, dynamic]` receives the tokens up to end-of-text. Compare candidates end to end
-with:
+`model_contract/bench_text_variants.py` compares the text query path of two or more binaries,
+each with its own pinned text model: warm-server `text_inference` and total time from `--timing`,
+one-shot time and peak memory, and shared-server memory. Run `bench.py prepare` first. To try a
+text model that is not pinned yet, build a binary whose `TEXT_MODEL` manifest entry names it and
+add the file to `artifacts.json`.
 
 ```sh
-python3 benchmarks/model_contract/bench_text_variants.py --binary target/release/visiongrep \
-    --variant fp32-77 pinned --variant candidate /path/to/text.onnx
+python3 benchmarks/model_contract/bench_text_variants.py \
+    --variant before /path/to/old/visiongrep --variant after target/release/visiongrep
 ```

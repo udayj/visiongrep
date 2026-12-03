@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Use a dynamically quantized INT8 text model that runs only on a query's tokens instead of a
+  fixed 77. On an Apple Silicon Mac, a novel text query on a warm shared server drops from 11.5 to
+  4.8 ms (`text_inference` 8.0 → 1.7 ms), a one-shot `--no-server` search from 172 to about
+  115 ms, and shared-server memory from about 600 to 365 MiB. The text model download shrinks
+  from 254 to 141 MB. On COCO val2017 text-to-image retrieval, recall changed by +0.0004, -0.0005
+  and +0.0008 at 1, 5 and 10. Cached query embeddings are re-embedded once; image indexes are
+  unchanged.
 - `--timing` searches use the shared server instead of forcing an in-process run, so warm-server
   latency can be broken down by phase. The report adds `environment.execution`, which records
   whether the shared server served the search and whether each model session was already loaded.

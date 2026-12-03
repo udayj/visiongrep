@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -15,25 +14,21 @@ use crate::timing::{ModelMetadata, Phase, TimingRecorder};
 
 const VERIFIED_MANIFEST_VERSION: u32 = 1;
 const VERIFIED_MANIFEST_SUFFIX: &str = ".verified.json";
-const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-dynamic-int8-v1";
+const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-text-dynamic-int8-v1";
 const IMAGE_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=eb7afd0e67f255f36008bbd4b05cfcaeb47504f0;sha256=f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe;quant=dynamic-int8-v1;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization";
-const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=17b9d07433aad73f70d338d8a1c7a4cef83887e0;sha256=ee267cd64f0f77362670ae0140476ed51ee8c5a761d41636e09997f2fdddcacc;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-pad-0";
-/// Names a local text model to load instead of the pinned download. Development use only: it
-/// exists to benchmark candidate encoders without changing the pinned manifest.
-const DEV_TEXT_MODEL_ENV: &str = "VISIONGREP_DEV_TEXT_MODEL";
+const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=464939d43cb34b53be3414f1157599e3986a9a31;sha256=78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74;quant=dynamic-int8-v1;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-trim-eot";
 const OPENCLIP_MODEL_REVISION: &str = "4afec35ffe57a943d569ff7ee888061830164da8";
-const RCLIP_MODEL_REVISION: &str = "17b9d07433aad73f70d338d8a1c7a4cef83887e0";
 const VISION_MODEL_REVISION: &str = "eb7afd0e67f255f36008bbd4b05cfcaeb47504f0";
-const TEXT_MODEL_REVISION: &str = RCLIP_MODEL_REVISION;
+const TEXT_MODEL_REVISION: &str = "464939d43cb34b53be3414f1157599e3986a9a31";
 const TOKENIZER_REVISION: &str = OPENCLIP_MODEL_REVISION;
 
 pub(super) const VISION_MODEL_SHA256: &str =
     "f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe";
 pub(super) const TEXT_MODEL_SHA256: &str =
-    "ee267cd64f0f77362670ae0140476ed51ee8c5a761d41636e09997f2fdddcacc";
+    "78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74";
 const TOKENIZER_SHA256: &str = "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85";
 const VISION_MODEL_SIZE: u64 = 118_843_779;
-const TEXT_MODEL_SIZE: u64 = 254_344_274;
+const TEXT_MODEL_SIZE: u64 = 141_420_347;
 const TOKENIZER_SIZE: u64 = 2_224_081;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +68,9 @@ const VISION_MODEL: ArtifactSpec = ArtifactSpec {
 };
 const TEXT_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP text model",
-    repository: "yurijmikhalevich/rclip-models",
+    repository: "udayjjw/visiongrep",
     revision: TEXT_MODEL_REVISION,
-    file: "ViT-B-32-256-datacomp_s34b_b86k/textual.onnx",
+    file: "textual-dynamic-int8-full.onnx",
     sha256: TEXT_MODEL_SHA256,
     size: TEXT_MODEL_SIZE,
 };
@@ -109,66 +104,16 @@ pub(crate) struct ModelPaths {
     pub(crate) vision_model: PathBuf,
     pub(crate) text_model: PathBuf,
     pub(crate) tokenizer: PathBuf,
-    pub(crate) text_source: TextModelSource,
-}
-
-/// Where the text model comes from, which decides how it is verified and identified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TextModelSource {
-    /// The pinned download, verified against its manifest checksum.
-    Pinned,
-    /// A local file named by `VISIONGREP_DEV_TEXT_MODEL`. It is not checksummed; its size and
-    /// modification time identify it in the query embedding contract and the graph cache.
-    Development { identity: String },
-}
-
-impl TextModelSource {
-    /// Identifies the text model's content for caches derived from it.
-    pub(super) fn cache_identity(&self) -> &str {
-        match self {
-            Self::Pinned => TEXT_MODEL_SHA256,
-            Self::Development { identity } => identity,
-        }
-    }
 }
 
 impl ModelPaths {
     pub(super) fn in_dir(model_dir: &Path) -> Self {
         Self {
             vision_model: model_dir.join("datacomp_vision_int8.onnx"),
-            text_model: model_dir.join("datacomp_text.onnx"),
+            text_model: model_dir.join("datacomp_text_int8.onnx"),
             tokenizer: model_dir.join("datacomp_tokenizer.json"),
-            text_source: TextModelSource::Pinned,
         }
     }
-
-    /// Applies the development text model override, if one is configured.
-    pub(super) fn resolve(model_dir: &Path) -> Result<Self, VisionGrepError> {
-        let mut paths = Self::in_dir(model_dir);
-        if let Some((path, source)) = development_text_model()? {
-            paths.text_model = path;
-            paths.text_source = source;
-        }
-        Ok(paths)
-    }
-}
-
-fn development_text_model() -> Result<Option<(PathBuf, TextModelSource)>, VisionGrepError> {
-    let Some(path) = std::env::var_os(DEV_TEXT_MODEL_ENV).filter(|path| !path.is_empty()) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(path);
-    if !path.is_file() {
-        return Err(VisionGrepError::ModelMissing { path });
-    }
-    let Some(identity) = artifact_identity(&path)? else {
-        return Err(VisionGrepError::DevelopmentTextModelUnidentifiable { path });
-    };
-    let identity = format!(
-        "development-text-model;size={};modified_unix_ns={}",
-        identity.size, identity.modified_unix_ns,
-    );
-    Ok(Some((path, TextModelSource::Development { identity })))
 }
 
 pub(crate) enum ArtifactEvent {
@@ -186,7 +131,7 @@ pub(crate) fn model_paths() -> Result<ModelPaths, VisionGrepError> {
         source,
     })?;
 
-    ModelPaths::resolve(&model_dir)
+    Ok(ModelPaths::in_dir(&model_dir))
 }
 
 pub(super) fn model_dir() -> Result<PathBuf, VisionGrepError> {
@@ -205,18 +150,11 @@ pub(crate) fn timing_metadata() -> ModelMetadata {
     }
 }
 
-pub(crate) fn embedding_contract() -> Result<EmbeddingContract, VisionGrepError> {
-    let query = match development_text_model()? {
-        None => Cow::Borrowed(QUERY_EMBEDDING_CONTRACT),
-        Some((_, source)) => Cow::Owned(format!(
-            "{};tokenizer_sha256={TOKENIZER_SHA256};tokens=openclip-77-model-declared-length",
-            source.cache_identity(),
-        )),
-    };
-    Ok(EmbeddingContract {
+pub(crate) fn embedding_contract() -> EmbeddingContract {
+    EmbeddingContract {
         image: IMAGE_EMBEDDING_CONTRACT,
-        query,
-    })
+        query: QUERY_EMBEDDING_CONTRACT,
+    }
 }
 
 pub(crate) fn ensure_vision_artifacts(
@@ -240,33 +178,21 @@ pub(crate) fn ensure_text_artifacts(
     timing: &mut TimingRecorder,
     verification: ArtifactVerification,
 ) -> Result<(), VisionGrepError> {
-    match paths.text_source {
-        TextModelSource::Pinned => ensure_artifact(
-            TEXT_MODEL,
-            &paths.text_model,
-            on_event,
-            timing,
-            verification,
-        )?,
-        TextModelSource::Development { .. } => {
-            if !paths.text_model.is_file() {
-                return Err(VisionGrepError::ModelMissing {
-                    path: paths.text_model.clone(),
-                });
-            }
-        }
-    }
+    ensure_artifact(
+        TEXT_MODEL,
+        &paths.text_model,
+        on_event,
+        timing,
+        verification,
+    )?;
     ensure_artifact(TOKENIZER, &paths.tokenizer, on_event, timing, verification)?;
 
     Ok(())
 }
 
 pub(crate) fn text_artifacts_verified(paths: &ModelPaths) -> Result<bool, VisionGrepError> {
-    let text_model_verified = match paths.text_source {
-        TextModelSource::Pinned => verified_manifest_matches(TEXT_MODEL, &paths.text_model)?,
-        TextModelSource::Development { .. } => paths.text_model.is_file(),
-    };
-    Ok(text_model_verified && verified_manifest_matches(TOKENIZER, &paths.tokenizer)?)
+    Ok(verified_manifest_matches(TEXT_MODEL, &paths.text_model)?
+        && verified_manifest_matches(TOKENIZER, &paths.tokenizer)?)
 }
 
 pub(crate) fn cache_dir() -> Result<PathBuf, VisionGrepError> {
@@ -609,7 +535,7 @@ mod tests {
             ),
             (
                 TEXT_MODEL,
-                "https://huggingface.co/yurijmikhalevich/rclip-models/resolve/17b9d07433aad73f70d338d8a1c7a4cef83887e0/ViT-B-32-256-datacomp_s34b_b86k/textual.onnx",
+                "https://huggingface.co/udayjjw/visiongrep/resolve/464939d43cb34b53be3414f1157599e3986a9a31/textual-dynamic-int8-full.onnx",
             ),
             (
                 TOKENIZER,
@@ -629,43 +555,12 @@ mod tests {
             VISION_MODEL.revision, VISION_MODEL.sha256,
         );
         let query = format!(
-            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};tokenizer_sha256={};tokens=openclip-77-pad-0",
+            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};quant=dynamic-int8-v1;tokenizer_sha256={};tokens=openclip-77-trim-eot",
             TEXT_MODEL.revision, TEXT_MODEL.sha256, TOKENIZER.sha256,
         );
 
         assert_eq!(IMAGE_EMBEDDING_CONTRACT, image);
         assert_eq!(QUERY_EMBEDDING_CONTRACT, query);
-    }
-
-    #[test]
-    fn development_text_model_is_used_as_is_and_never_downloaded() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut paths = ModelPaths::in_dir(directory.path());
-        paths.text_model = directory.path().join("candidate.onnx");
-        paths.text_source = TextModelSource::Development {
-            identity: "development-text-model;size=1;modified_unix_ns=1".to_owned(),
-        };
-        let mut timing = TimingRecorder::disabled(timing_metadata());
-
-        assert!(!text_artifacts_verified(&paths).unwrap());
-        let error = ensure_text_artifacts(
-            &paths,
-            &mut |_| panic!("development text model must not be downloaded"),
-            &mut timing,
-            ArtifactVerification::Fast,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, VisionGrepError::ModelMissing { ref path } if *path == paths.text_model)
-        );
-
-        fs::write(&paths.text_model, b"candidate").unwrap();
-        // The tokenizer is still pinned and verified.
-        assert!(!text_artifacts_verified(&paths).unwrap());
-        assert_eq!(
-            paths.text_source.cache_identity(),
-            "development-text-model;size=1;modified_unix_ns=1"
-        );
     }
 
     #[test]

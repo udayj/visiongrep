@@ -15,6 +15,11 @@
     "sha256": "ee267cd64f0f77362670ae0140476ed51ee8c5a761d41636e09997f2fdddcacc"
   },
   {
+    "name": "datacomp_text_int8.onnx",
+    "url": "https://huggingface.co/udayjjw/visiongrep/resolve/464939d43cb34b53be3414f1157599e3986a9a31/textual-dynamic-int8-full.onnx",
+    "sha256": "78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74"
+  },
+  {
     "name": "datacomp_tokenizer.json",
     "url": "https://huggingface.co/laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K/resolve/4afec35ffe57a943d569ff7ee888061830164da8/tokenizer.json",
     "sha256": "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85"

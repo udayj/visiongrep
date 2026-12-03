@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Compare text encoder variants end to end with one VisionGrep binary.
+"""Compare the text query path of VisionGrep binaries end to end.
 
-Each variant gets its own cache directory, so its own shared server, index and optimized-graph
-cache. ``pinned`` uses the downloaded model; any other variant loads a local model through
-``VISIONGREP_DEV_TEXT_MODEL``. Images come from ``bench.py prepare``.
+Each variant is a binary with its own pinned text model, for example the build before and after a
+text model change. Each gets its own cache directory, so its own shared server, index and
+optimized-graph cache, with the models from ``bench.py prepare``. To benchmark a text model that is
+not pinned yet, build a binary whose ``TEXT_MODEL`` manifest entry names it and add the file to
+``artifacts.json``.
 
 Reported per variant and query set:
 - warm server: ``--timing`` reports for novel queries, which must say ``shared_server``,
 - one-shot: ``--no-server`` wall time and peak RSS for a novel query with a warm index and
   optimized-graph cache,
-- the model file size.
+- the shared server's resident memory after a few queries.
 """
 
 from __future__ import annotations
@@ -29,8 +31,6 @@ BENCHMARKS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BENCHMARKS))
 import bench  # noqa: E402
 
-PINNED_MODELS = Path.home() / ".cache/visiongrep/models"
-MODEL_FILES = ("datacomp_vision_int8.onnx", "datacomp_text.onnx", "datacomp_tokenizer.json")
 QUERIES = {
     "short": [
         "a dog", "red car", "sunset beach", "a cat", "pizza", "snowy mountain", "two horses",
@@ -57,29 +57,21 @@ QUERIES = {
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--variant", nargs=2, action="append", required=True, metavar=("NAME", "MODEL"),
-                        help="MODEL is 'pinned' or a local ONNX text model")
+    parser.add_argument("--variant", nargs=2, action="append", required=True, metavar=("NAME", "BINARY"))
     parser.add_argument("--samples", type=int, default=12)
     parser.add_argument("--one-shot-samples", type=int, default=7)
     parser.add_argument("--output", type=Path)
     return parser.parse_args()
 
 
-def stage(root, binary, model):
+def stage(root, binary):
     models = root / "cache/visiongrep/models"
     models.mkdir(parents=True)
-    for name in MODEL_FILES:
-        (models / name).symlink_to(PINNED_MODELS / name)
-        # Verified manifests key on size and mtime, which a symlink shares with its target.
-        shutil.copyfile(PINNED_MODELS / f"{name}.verified.json", models / f"{name}.verified.json")
+    for row in bench.read(BENCHMARKS / "artifacts.json"):
+        (models / row["name"]).symlink_to(bench.CACHE / "objects" / row["sha256"])
     env = os.environ.copy()
     env["XDG_CACHE_HOME"] = str(root / "cache")
-    env.pop("VISIONGREP_DEV_TEXT_MODEL", None)
-    if model != "pinned":
-        env["VISIONGREP_DEV_TEXT_MODEL"] = str(Path(model).resolve())
-    size = (PINNED_MODELS / "datacomp_text.onnx" if model == "pinned" else Path(model)).stat().st_size
-    return {"binary": binary, "env": env, "root": root, "text_model_bytes": size}
+    return {"binary": binary.resolve(), "env": env, "root": root}
 
 
 def search(variant, images, query, *extra):
@@ -127,7 +119,7 @@ def main():
     args = parse_args()
     rows = bench.inputs()
     bench.verify(rows)
-    report = {"binary": str(args.binary), "samples": args.samples, "variants": {}}
+    report = {"samples": args.samples, "variants": {}}
     with tempfile.TemporaryDirectory(prefix="vg-", dir="/tmp") as directory:
         # The shared server socket lives under XDG_CACHE_HOME, whose path must stay short.
         root = Path(directory)
@@ -135,13 +127,13 @@ def main():
         images.mkdir()
         for row in rows:
             shutil.copyfile(bench.CACHE / "objects" / row["sha256"], images / row["file_name"])
-        variants = {name: stage(root / name, args.binary, model) for name, model in args.variant}
+        variants = {name: stage(root / name, Path(binary)) for name, binary in args.variant}
         try:
             for name, variant in variants.items():
                 print(f"{name}: indexing and warming the server", file=sys.stderr, flush=True)
                 search(variant, images, "warmup query one")
                 timed_search(variant, images, "warmup query two")
-                report["variants"][name] = {"text_model_bytes": variant["text_model_bytes"], "server": {}}
+                report["variants"][name] = {"binary": str(variant["binary"]), "server": {}}
             for label, queries in QUERIES.items():
                 samples = {name: [] for name in variants}
                 for n in range(args.samples):
@@ -182,13 +174,12 @@ def main():
     for name, row in report["variants"].items():
         for label, values in row["server"].items():
             print(f"{name:16} {label:7} {values['median_text_inference_ms']:18.2f} {values['median_total_wall_ms']:9.2f}")
-    print(f"\n{'variant':16} {'one-shot ms':>12} {'one-shot RSS MiB':>17} {'server RSS MiB':>15} {'model MiB':>10}")
+    print(f"\n{'variant':16} {'one-shot ms':>12} {'one-shot RSS MiB':>17} {'server RSS MiB':>15}")
     for name, row in report["variants"].items():
         server = row["server_rss_bytes"]
         print(f"{name:16} {row['one_shot']['median_wall_ms']:12.1f} "
               f"{row['one_shot']['median_peak_rss_bytes'] / 1048576:17.1f} "
-              f"{(server[0] / 1048576 if len(server) == 1 else float('nan')):15.1f} "
-              f"{row['text_model_bytes'] / 1048576:10.1f}")
+              f"{(server[0] / 1048576 if len(server) == 1 else float('nan')):15.1f}")
 
 
 if __name__ == "__main__":

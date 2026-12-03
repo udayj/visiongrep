@@ -92,7 +92,7 @@ Two pinned ONNX files and their exact tokenizer, downloaded on first run:
 | File | Source | Size |
 |---|---|---|
 | `datacomp_vision_int8.onnx` | Dynamically quantized rclip vision conversion of `laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K`; final projection and first transformer block remain FP32 | 118,843,779 bytes |
-| `datacomp_text.onnx` | matching rclip text encoder conversion | 254,344,274 bytes |
+| `datacomp_text_int8.onnx` | Text tower of the same checkpoint exported with a dynamic sequence length and dynamically quantized to INT8 | 141,420,347 bytes |
 | `datacomp_tokenizer.json` | pinned original OpenCLIP tokenizer contract | 2,224,081 bytes |
 
 Download destination: `~/.cache/visiongrep/models/`
@@ -277,9 +277,11 @@ tensor buffers.
 
 ### Text embedding
 
-1. Tokenize with the matching OpenCLIP tokenizer: include special tokens, truncate to 77 positions,
-   and right-pad to 77 with ID `0` and token `<|endoftext|>`
-2. Run through `datacomp_text.onnx` — one `input_ids [1, 77]` input and output `[1, 512]`
+1. Tokenize with the matching OpenCLIP tokenizer: include special tokens and truncate to 77
+   positions, so the sequence ends with the end-of-text token. Do not pad: the causal attention
+   mask means the tokens up to end-of-text never see OpenCLIP's zero padding.
+2. Run through `datacomp_text_int8.onnx` — one `input_ids [1, tokens]` input (2 to 77 tokens) and
+   output `[1, 512]`
 3. L2-normalize the output vector
 
 ### Search
@@ -306,8 +308,8 @@ $ visiongrep "sunset over water" ./photos/
 Downloading DataComp CLIP vision model (119 MB)...
 [████████████████████░░░░░░░░░░] 80/119 MB  4.2 MB/s  eta 9s
 
-Downloading DataComp CLIP text model (254 MB)...
-[██████████████████████████████] 254/254 MB  done
+Downloading DataComp CLIP text model (141 MB)...
+[██████████████████████████████] 141/141 MB  done
 
 Indexing 1,432 images...
 [██████████████████████████████] 1432/1432  done  (43s)

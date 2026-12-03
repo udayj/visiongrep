@@ -13,7 +13,7 @@ use serde::Deserialize;
 const QUERY: &str = "a red and blue picture";
 const ARTIFACTS: [&str; 3] = [
     "datacomp_vision_int8.onnx",
-    "datacomp_text.onnx",
+    "datacomp_text_int8.onnx",
     "datacomp_tokenizer.json",
 ];
 
@@ -726,7 +726,12 @@ fn failed_text_reindex_preserves_the_previous_index() {
     let fixture = Fixture::with_models();
     fixture.search(QUERY, &[]);
     let original = fs::read(fixture.index()).unwrap();
-    fs::remove_file(fixture.cache.join("visiongrep/models/datacomp_text.onnx")).unwrap();
+    fs::remove_file(
+        fixture
+            .cache
+            .join("visiongrep/models/datacomp_text_int8.onnx"),
+    )
+    .unwrap();
     let output = fixture
         .text_command(QUERY)
         .args(["--reindex", "--json", "--quiet"])

@@ -2,7 +2,7 @@
 """Compare text encoder variants on COCO val2017 text-to-image retrieval.
 
 Every variant is scored against the same image embeddings from the shipped INT8 vision model.
-The pinned 77-token model receives padded input. Every ``--candidate`` receives one caption at a
+The FP32 77-token rclip model receives padded input. Every ``--candidate`` receives one caption at a
 time, trimmed just past its end-of-text token, exactly as VisionGrep runs a query: dynamic INT8
 activation scales depend on the whole input tensor, so batched or padded input would not be
 representative of production.
@@ -32,7 +32,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--coco", type=Path, required=True, help="directory containing val2017/ and annotations/")
     parser.add_argument("--visual-int8", type=Path, required=True)
-    parser.add_argument("--textual-fp32", type=Path, required=True, help="pinned 77-token model")
+    parser.add_argument("--textual-fp32", type=Path, required=True, help="FP32 77-token rclip model")
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--candidate", nargs=2, action="append", default=[], metavar=("NAME", "PATH"))
     parser.add_argument("--image-cache", type=Path, help="reuse or save INT8 image embeddings (.npy)")
@@ -84,7 +84,7 @@ def main():
     tokens = np.asarray([row.ids for row in tokenizer.encode_batch(captions)], dtype=np.int64)
     lengths = tokens.argmax(axis=1) + 1
 
-    print("Embedding captions with the pinned 77-token model...", file=sys.stderr, flush=True)
+    print("Embedding captions with the FP32 77-token model...", file=sys.stderr, flush=True)
     baseline = common.coco_text_embeddings(common.create_session(args.textual_fp32), tokens)
     variants = {"fp32-77": baseline}
     for name, path in args.candidate:

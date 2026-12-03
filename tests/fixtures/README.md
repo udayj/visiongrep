@@ -8,8 +8,12 @@ original OpenCLIP safetensors with `open_clip_torch` 3.3.0, then checked against
 ONNX conversion. It contains exact token IDs plus normalized text and image embeddings. The image
 cases cover landscape, portrait, and square geometry, and the queries include ordinary, long-form,
 screenshot, and Unicode text. Contract revisions and checksums are embedded in the fixture.
-The quantized vision model is compared with the FP32 reference using a cosine tolerance; its
-scores use an absolute tolerance because quantization can change scores and rankings. Dynamic
+The quantized vision and text models are compared with the FP32 reference using a cosine
+tolerance of 0.99, and token IDs must match exactly. The text model receives the IDs up to the
+end-of-text token; the fixture stores them padded to 77 as OpenCLIP produces them. On all 25,014
+COCO val2017 captions the INT8 text embeddings have cosine at least 0.99548 against FP32, and the
+fixture queries at least 0.99954. Scores use an absolute tolerance because quantization can change
+scores and rankings. Dynamic
 activation quantization can also make batched and single-image outputs differ slightly. The
 batching test uses a black-and-white checkerboard and a red circle on blue, checks that their
 single-image embeddings are distinct, and requires each batched embedding to be closer to its

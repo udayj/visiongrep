@@ -51,9 +51,7 @@ impl Models {
         let Ok(model_dir) = artifacts::model_dir() else {
             return;
         };
-        let Ok(paths) = ModelPaths::resolve(&model_dir) else {
-            return;
-        };
+        let paths = ModelPaths::in_dir(&model_dir);
         self.preload_text_at(&paths);
     }
 
