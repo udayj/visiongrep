@@ -217,6 +217,7 @@ fn execute(
             top,
             threshold,
             reindex,
+            timing,
         } => {
             let query = match query {
                 protocol::Query::Text(text) if !text.trim().is_empty() => Query::Text(text),
@@ -239,8 +240,13 @@ fn execute(
                 Some(index),
                 ArtifactVerification::Fast,
             );
-            let mut timing = TimingRecorder::new(false, crate::model::timing_metadata());
+            let mut timing = TimingRecorder::new(timing, crate::model::timing_metadata());
+            if timing.is_enabled() {
+                timing.set_model_sessions(models.session_states());
+            }
             let results = search_with_models(&request, models, on_event, &mut timing)?;
+            // Converting results is response encoding, which the client reports as transport.
+            let timing = timing.into_served();
             let results = results
                 .into_iter()
                 .map(|result| {
@@ -254,7 +260,7 @@ fn execute(
                     })
                 })
                 .collect::<Result<_, io::Error>>()?;
-            Ok(Response::Results(results))
+            Ok(Response::Results { results, timing })
         }
         Request::Index(target) => {
             let (root, index) = target.into_paths()?;

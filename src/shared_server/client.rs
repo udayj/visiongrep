@@ -14,17 +14,27 @@ use crate::application::{SearchRequest, resolve_root};
 use crate::error::VisionGrepError;
 use crate::index::{IndexLocation, SearchRoot};
 use crate::ranking::SearchResult;
+use crate::timing::{Phase, TimingRecorder};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Runs a search on the shared server, or returns `None` when the caller should run it in-process.
+///
+/// When `timing` is enabled, the server measures its phases and they are merged into `timing`.
 pub(crate) fn search(
     request: &SearchRequest,
     on_event: impl FnMut(Event),
+    timing: &mut TimingRecorder,
 ) -> Result<Option<Vec<SearchResult>>, VisionGrepError> {
     // Validate locally first so errors name the user's paths and an invalid request starts no server.
+    let validation_started = timing.start();
     let (root, target) = resolve_target(request.path(), request.index_path())?;
     let query = request.query().resolve()?.into();
-    let Some(stream) = connect_or_start() else {
+    timing.record(Phase::PathValidationCanonicalization, validation_started);
+    let connection_started = timing.start();
+    let stream = connect_or_start();
+    timing.record(Phase::ServerConnection, connection_started);
+    let Some(stream) = stream else {
         return Ok(None);
     };
     let request = Request::Search {
@@ -33,9 +43,23 @@ pub(crate) fn search(
         top: request.top(),
         threshold: request.threshold(),
         reindex: request.is_reindex(),
+        timing: timing.is_enabled(),
     };
-    let results = match send_request(stream, &request, on_event)? {
-        Reply::Response(Response::Results(results)) => results,
+    let request_started = timing.start();
+    let reply = send_request(stream, &request, on_event)?;
+    let round_trip = request_started.map(|started| started.elapsed());
+    let results = match reply {
+        Reply::Response(Response::Results {
+            results,
+            timing: served,
+        }) => {
+            match (served, round_trip) {
+                (Some(served), Some(round_trip)) => timing.merge_served(served, round_trip),
+                (None, None) => {}
+                _ => return Err(invalid_response()),
+            }
+            results
+        }
         Reply::Unanswered => return Ok(None),
         _ => return Err(invalid_response()),
     };
@@ -247,7 +271,12 @@ mod tests {
             None,
             ArtifactVerification::Fast,
         );
-        let result = search(&request, |_| panic!("no server should be contacted"));
+        let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let result = search(
+            &request,
+            |_| panic!("no server should be contacted"),
+            &mut timing,
+        );
         assert!(matches!(
             result,
             Err(VisionGrepError::QueryImageNotFile { path }) if path == query

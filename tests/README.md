@@ -48,7 +48,7 @@ Tests launch the real executable with small PNG corpora and inspect its output, 
 reports, and SQLite state. Each test gets a temporary corpus, index, and cache directory. Its model
 files are symlinks to the shared installation; verification manifests and mutations stay isolated.
 The socket suite exercises automatic startup, shared models and shutdown. One-shot fixtures use
-`--no-server` or `--timing` to keep their model sessions scoped to the command.
+`--no-server` to keep their model sessions scoped to the command.
 Missing fixture models fail with setup instructions instead of silently skipping a test. An
 unavailable proxy makes accidental download attempts fail.
 
@@ -101,6 +101,7 @@ Tests of internal Rust APIs use the production types directly; these E2Es test t
 | Ingestion batches | Nine valid images cross the vision batch boundary with and without cache; 257 files cross the database batch boundary with only two valid images requiring inference |
 | Unavailable download | Exit 2, empty stdout, no partial artifacts or cached embeddings |
 | Timing output | Timing JSON on stderr preserves result JSON on stdout; invalid timing destinations return exit 2 |
+| Server timing | A `--timing` search goes through a running server, matches in-process results, and reports server phases with `execution.mode` `shared_server`; `--no-server --timing` stays in-process |
 | Explicit model verification | `--verify-models` works with installed artifacts and creates the query cache without downloads |
 
 Inline unit tests also cover non-finite embeddings and malformed embedding byte lengths, invalid

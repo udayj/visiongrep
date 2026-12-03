@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `--timing` searches use the shared server instead of forcing an in-process run, so warm-server
+  latency can be broken down by phase. The report adds `environment.execution`, which records
+  whether the shared server served the search and whether each model session was already loaded.
+  Use `--no-server --timing` to time an in-process run.
+- Time phases that were previously untimed or merged into others: server connection, socket
+  transport, index lock wait, model session lock wait, query cache lookup and write, index close,
+  and `--reindex` index installation.
+- Stop counting the macOS total-memory lookup (a `sysctl` subprocess) toward `total_wall_ms`.
+
 ## 0.5.0
 
 - Index the first frame of GIFs, the first page of TIFFs, and embedded JPEG previews in supported

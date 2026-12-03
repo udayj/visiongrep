@@ -11,6 +11,7 @@ use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 
 use crate::embedding::{EmbeddingContract, NormalizedEmbedding};
 use crate::error::VisionGrepError;
+use crate::timing::{Phase, TimingRecorder};
 
 use super::scan::ImageFile;
 
@@ -208,17 +209,23 @@ impl ImageIndex {
         location.path.exists()
     }
 
+    /// Locks the index, waiting for another holder if needed, then opens it and checks its schema.
     pub(crate) fn open(
         location: &IndexLocation,
         search_root: &Path,
         contract: EmbeddingContract,
         on_wait: impl FnOnce(),
+        timing: &mut TimingRecorder,
     ) -> Result<Self, VisionGrepError> {
+        let lock_started = timing.start();
         let lock = IndexLock::acquire(location.path(), on_wait)?;
+        timing.record(Phase::IndexLockWait, lock_started);
+        let open_started = timing.start();
         let conn = Connection::open(location.path())?;
         let mut index =
             Self::from_connection(conn, location.path().to_owned(), search_root, contract)?;
         index.lock = Some(lock);
+        timing.record(Phase::IndexOpenSchemaInitialization, open_started);
         Ok(index)
     }
 
@@ -698,22 +705,38 @@ mod tests {
 
     use super::*;
 
+    fn disabled_timing() -> TimingRecorder {
+        TimingRecorder::disabled(crate::model::timing_metadata())
+    }
+
     #[test]
     fn busy_index_notifies_before_waiting_and_opens_after_release() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let location = local_location(root);
-        let first = ImageIndex::open(&location, root, test_contract(), || {
-            panic!("an uncontended lock should not notify");
-        })
+        let first = ImageIndex::open(
+            &location,
+            root,
+            test_contract(),
+            || {
+                panic!("an uncontended lock should not notify");
+            },
+            &mut disabled_timing(),
+        )
         .unwrap();
         let (notify, waiting) = mpsc::channel();
         let (opened, finished) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(move || {
-                let index = ImageIndex::open(&location, root, test_contract(), move || {
-                    notify.send(()).unwrap();
-                })
+                let index = ImageIndex::open(
+                    &location,
+                    root,
+                    test_contract(),
+                    move || {
+                        notify.send(()).unwrap();
+                    },
+                    &mut disabled_timing(),
+                )
                 .unwrap();
                 opened.send(index.image_count().unwrap()).unwrap();
             });
@@ -758,7 +781,14 @@ mod tests {
     }
 
     fn open_disk_index(root: &Path) -> ImageIndex {
-        ImageIndex::open(&local_location(root), root, test_contract(), || {}).unwrap()
+        ImageIndex::open(
+            &local_location(root),
+            root,
+            test_contract(),
+            || {},
+            &mut disabled_timing(),
+        )
+        .unwrap()
     }
 
     fn create_staged_index(root: &Path) -> StagedImageIndex {
@@ -923,7 +953,7 @@ mod tests {
         let original = fs::read(location.path()).unwrap();
 
         assert!(matches!(
-            ImageIndex::open(&location, root.path(), test_contract(), || {}),
+            ImageIndex::open(&location, root.path(), test_contract(), || {}, &mut disabled_timing()),
             Err(VisionGrepError::IndexVersionTooNew { found, supported })
                 if found == future_version && supported == EMBEDDING_CACHE_VERSION
         ));
@@ -1085,8 +1115,14 @@ mod tests {
         let file = image_file(PathBuf::from("image.jpg"));
         let query_embedding = embedding();
         {
-            let mut index =
-                ImageIndex::open(&location, directory.path(), test_contract(), || {}).unwrap();
+            let mut index = ImageIndex::open(
+                &location,
+                directory.path(),
+                test_contract(),
+                || {},
+                &mut disabled_timing(),
+            )
+            .unwrap();
             insert(&mut index, &file);
             index
                 .upsert_query_embedding("cached query", &query_embedding)
@@ -1098,8 +1134,14 @@ mod tests {
             query: test_contract().query,
         };
         {
-            let mut index =
-                ImageIndex::open(&location, directory.path(), image_changed, || {}).unwrap();
+            let mut index = ImageIndex::open(
+                &location,
+                directory.path(),
+                image_changed,
+                || {},
+                &mut disabled_timing(),
+            )
+            .unwrap();
             assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
             assert_eq!(
                 index.query_embedding("cached query").unwrap(),
@@ -1112,7 +1154,14 @@ mod tests {
             image: image_changed.image,
             query: "changed-query-contract",
         };
-        let index = ImageIndex::open(&location, directory.path(), query_changed, || {}).unwrap();
+        let index = ImageIndex::open(
+            &location,
+            directory.path(),
+            query_changed,
+            || {},
+            &mut disabled_timing(),
+        )
+        .unwrap();
         assert_eq!(index.all_embeddings(Path::new("")).unwrap().len(), 1);
         assert!(index.query_embedding("cached query").unwrap().is_none());
     }
@@ -1126,9 +1175,24 @@ mod tests {
         fs::create_dir(&second_root).unwrap();
         let index_path = directory.path().join("shared.db");
         let location = IndexLocation::resolve(&first_root, Some(&index_path)).unwrap();
-        drop(ImageIndex::open(&location, &first_root, test_contract(), || {}).unwrap());
+        drop(
+            ImageIndex::open(
+                &location,
+                &first_root,
+                test_contract(),
+                || {},
+                &mut disabled_timing(),
+            )
+            .unwrap(),
+        );
 
-        let error = match ImageIndex::open(&location, &second_root, test_contract(), || {}) {
+        let error = match ImageIndex::open(
+            &location,
+            &second_root,
+            test_contract(),
+            || {},
+            &mut disabled_timing(),
+        ) {
             Ok(_) => panic!("wrong-root index reuse unexpectedly succeeded"),
             Err(error) => error,
         };
@@ -1143,7 +1207,16 @@ mod tests {
         let index_path = index_directory.path().join("external.db");
         let location = IndexLocation::resolve(root.path(), Some(&index_path)).unwrap();
 
-        drop(ImageIndex::open(&location, root.path(), test_contract(), || {}).unwrap());
+        drop(
+            ImageIndex::open(
+                &location,
+                root.path(),
+                test_contract(),
+                || {},
+                &mut disabled_timing(),
+            )
+            .unwrap(),
+        );
 
         assert!(index_path.exists());
         assert!(!root.path().join(INDEX_FILE_NAME).exists());
@@ -1166,10 +1239,16 @@ mod tests {
         let location =
             IndexLocation::resolve(root.path(), Some(&index_directory.path().join("index.db")))
                 .unwrap();
-        let staged = ImageIndex::open(&location, root.path(), test_contract(), || {})
-            .unwrap()
-            .stage(root.path(), test_contract())
-            .unwrap();
+        let staged = ImageIndex::open(
+            &location,
+            root.path(),
+            test_contract(),
+            || {},
+            &mut disabled_timing(),
+        )
+        .unwrap()
+        .stage(root.path(), test_contract())
+        .unwrap();
         let expected_parent = index_directory.path().canonicalize().unwrap();
 
         assert_eq!(
@@ -1252,7 +1331,14 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let index = ImageIndex::open(&location, directory.path(), test_contract(), || {}).unwrap();
+        let index = ImageIndex::open(
+            &location,
+            directory.path(),
+            test_contract(),
+            || {},
+            &mut disabled_timing(),
+        )
+        .unwrap();
 
         assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
         assert_eq!(
@@ -1276,7 +1362,13 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let error = match ImageIndex::open(&location, directory.path(), test_contract(), || {}) {
+        let error = match ImageIndex::open(
+            &location,
+            directory.path(),
+            test_contract(),
+            || {},
+            &mut disabled_timing(),
+        ) {
             Ok(_) => panic!("index without root metadata unexpectedly opened"),
             Err(error) => error,
         };

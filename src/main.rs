@@ -62,12 +62,12 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
         crate::model::timing_metadata(),
     );
     let mut terminal = Terminal::new(command.output_format, command.quiet);
-    let use_socket =
-        !no_server && command.request.can_use_server() && command.timing_destination.is_none();
-    let socket_results = if use_socket {
-        shared_server::search(&command.request, |event| {
-            terminal.handle_server_event(event)
-        })?
+    let socket_results = if !no_server && command.request.can_use_server() {
+        shared_server::search(
+            &command.request,
+            |event| terminal.handle_server_event(event),
+            &mut timing,
+        )?
     } else {
         None
     };

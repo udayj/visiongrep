@@ -2,7 +2,7 @@ mod artifacts;
 mod graph_cache;
 mod runtime;
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use artifacts::ModelPaths;
 pub(crate) use artifacts::{
@@ -12,7 +12,7 @@ pub(crate) use artifacts::{
 pub(crate) use runtime::{TextSession, VisionSession};
 
 use crate::error::VisionGrepError;
-use crate::timing::{Phase, TimingRecorder};
+use crate::timing::{ModelSessionStates, Phase, SessionState, TimingRecorder};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SessionLifetime {
@@ -71,6 +71,14 @@ impl Models {
         *text = load_text_session(paths, &mut timing).ok();
     }
 
+    /// Reports which sessions are loaded without waiting for a session in use.
+    pub(crate) fn session_states(&self) -> ModelSessionStates {
+        ModelSessionStates {
+            text: session_state(&self.text),
+            vision: session_state(&self.vision),
+        }
+    }
+
     /// Reuses the vision session across corpus ingestion and query-image inference.
     pub(crate) fn with_vision<T>(
         &self,
@@ -78,10 +86,7 @@ impl Models {
         timing: &mut TimingRecorder,
         run: impl FnOnce(&mut VisionSession, &mut TimingRecorder) -> Result<T, VisionGrepError>,
     ) -> Result<T, VisionGrepError> {
-        let mut vision = self
-            .vision
-            .lock()
-            .map_err(|_| VisionGrepError::ModelSessionPoisoned { model: "vision" })?;
+        let mut vision = lock_session(&self.vision, "vision", timing)?;
         let session = match vision.as_mut() {
             Some(session) => session,
             None => {
@@ -105,16 +110,9 @@ impl Models {
         run: impl FnOnce(&mut TextSession, &mut TimingRecorder) -> Result<T, VisionGrepError>,
     ) -> Result<T, VisionGrepError> {
         if let SessionLifetime::Search = self.lifetime {
-            let mut vision = self
-                .vision
-                .lock()
-                .map_err(|_| VisionGrepError::ModelSessionPoisoned { model: "vision" })?;
-            *vision = None;
+            *lock_session(&self.vision, "vision", timing)? = None;
         }
-        let mut text = self
-            .text
-            .lock()
-            .map_err(|_| VisionGrepError::ModelSessionPoisoned { model: "text" })?;
+        let mut text = lock_session(&self.text, "text", timing)?;
         let session = match text.as_mut() {
             Some(session) => session,
             None => {
@@ -124,6 +122,34 @@ impl Models {
             }
         };
         run(session, timing)
+    }
+}
+
+fn lock_session<'a, T>(
+    session: &'a Mutex<Option<T>>,
+    model: &'static str,
+    timing: &mut TimingRecorder,
+) -> Result<MutexGuard<'a, Option<T>>, VisionGrepError> {
+    let started = timing.start();
+    let guard = session
+        .lock()
+        .map_err(|_| VisionGrepError::ModelSessionPoisoned { model })?;
+    timing.record(Phase::ModelLockWait, started);
+    Ok(guard)
+}
+
+fn session_state<T>(session: &Mutex<Option<T>>) -> SessionState {
+    match session.try_lock() {
+        Ok(session) => loaded_state(&session),
+        Err(TryLockError::Poisoned(poisoned)) => loaded_state(&poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => SessionState::Busy,
+    }
+}
+
+fn loaded_state<T>(session: &Option<T>) -> SessionState {
+    match session {
+        Some(_) => SessionState::Loaded,
+        None => SessionState::Unloaded,
     }
 }
 
