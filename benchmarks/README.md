@@ -67,11 +67,15 @@ read access to the bucket's `runs/` prefix.
 
 ## Text encoder
 
-VisionGrep's text model is a dynamic-sequence export of the OpenCLIP text tower, dynamically
-quantized to INT8. `model_contract/export_text.py` exports the tower with a dynamic sequence length
+VisionGrep's text model is an FP32 dynamic-sequence export of the OpenCLIP text tower.
+`model_contract/export_text.py` exports the tower with a dynamic sequence length
 and checks it against OpenCLIP, the FP32 77-token rclip ONNX model and the golden vectors.
 `model_contract/quantize_text.py` quantizes the export, and `model_contract/evaluate_text.py`
 compares COCO val2017 text-to-image recall of text models against the shipped INT8 vision model.
+Dynamic INT8 quantization of the text tower is not shipped. ONNX Runtime 1.24 is accurate on it
+only on CPUs where it uses KleidiAI's per-row activation quantization, such as the Apple M4. On
+x86 and M1-M3 its embeddings fell to cosine 0.55 against FP32, and keeping block 0 in FP32 fixed
+the accuracy but was slower than FP32 for short queries.
 These scripts need the pinned versions listed at the top of each file in an isolated virtual
 environment.
 

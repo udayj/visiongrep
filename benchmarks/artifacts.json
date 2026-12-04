@@ -15,9 +15,9 @@
     "sha256": "ee267cd64f0f77362670ae0140476ed51ee8c5a761d41636e09997f2fdddcacc"
   },
   {
-    "name": "datacomp_text_int8.onnx",
-    "url": "https://huggingface.co/udayjjw/visiongrep/resolve/464939d43cb34b53be3414f1157599e3986a9a31/textual-dynamic-int8-full.onnx",
-    "sha256": "78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74"
+    "name": "datacomp_text_dynamic.onnx",
+    "url": "https://huggingface.co/udayjjw/visiongrep/resolve/a363c67cc2ef29f6f3c81fab976a8e47d3da2321/textual-dynamic-fp32.onnx",
+    "sha256": "613d19de6184fc323d0d09b4c69001567233cf000c551ab5d48edce2f423f265"
   },
   {
     "name": "datacomp_tokenizer.json",

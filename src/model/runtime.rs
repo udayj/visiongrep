@@ -224,7 +224,6 @@ mod tests {
             .collect()
     }
 
-    const TEXT_COSINE_TOLERANCE: f32 = 0.99;
     const START_OF_TEXT: u32 = 49406;
     const END_OF_TEXT: u32 = 49407;
 
@@ -402,13 +401,9 @@ mod tests {
             report_maximum_error = report_maximum_error.max(maximum_error);
             report_minimum_cosine = report_minimum_cosine.min(cosine);
 
-            // The text model is dynamically quantized to INT8, so it cannot match the FP32
-            // reference bit for bit. Across all 25,014 COCO val2017 captions its embeddings have
-            // cosine 0.99954 on average and at least 0.99548 against the FP32 model, so 0.99
-            // leaves room for runtime differences while still catching a wrong model or input.
             assert!(
-                cosine >= TEXT_COSINE_TOLERANCE,
-                "query {:?} fell below the reference cosine: {cosine}, max error {maximum_error}",
+                maximum_error <= 1e-4,
+                "query {:?} exceeded the reference tolerance: {maximum_error}, cosine {cosine}",
                 case.query
             );
         }

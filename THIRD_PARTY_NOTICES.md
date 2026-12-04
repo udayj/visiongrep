@@ -9,7 +9,7 @@ upstream model is pinned at revision
 `4afec35ffe57a943d569ff7ee888061830164da8`, and its model card declares the
 model under the MIT license. The vision model is quantized from the rclip model
 repository's conversion at revision `17b9d07433aad73f70d338d8a1c7a4cef83887e0`;
-the text model is exported from the upstream OpenCLIP weights and quantized. The
+the text model is exported from the upstream OpenCLIP weights. The
 OpenCLIP copyright and
 permission notice is reproduced in
 [`third_party/OPENCLIP_LICENSE.txt`](third_party/OPENCLIP_LICENSE.txt).
