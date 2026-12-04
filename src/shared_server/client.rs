@@ -162,9 +162,11 @@ fn send_request(
 }
 
 fn peer_closed(error: &io::Error) -> bool {
+    // macOS reports a write to a Unix socket whose peer has already been torn down as
+    // `ENOTCONN` rather than `EPIPE`.
     matches!(
         error.kind(),
-        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected
     )
 }
 
