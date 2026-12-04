@@ -14,21 +14,21 @@ use crate::timing::{ModelMetadata, Phase, TimingRecorder};
 
 const VERIFIED_MANIFEST_VERSION: u32 = 1;
 const VERIFIED_MANIFEST_SUFFIX: &str = ".verified.json";
-const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-text-dynamic-int8-v1";
+const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-dynamic-int8-v1";
 const IMAGE_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=eb7afd0e67f255f36008bbd4b05cfcaeb47504f0;sha256=f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe;quant=dynamic-int8-v1;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization";
-const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=464939d43cb34b53be3414f1157599e3986a9a31;sha256=78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74;quant=dynamic-int8-v1;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-trim-eot";
+const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=a363c67cc2ef29f6f3c81fab976a8e47d3da2321;sha256=613d19de6184fc323d0d09b4c69001567233cf000c551ab5d48edce2f423f265;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-trim-eot";
 const OPENCLIP_MODEL_REVISION: &str = "4afec35ffe57a943d569ff7ee888061830164da8";
 const VISION_MODEL_REVISION: &str = "eb7afd0e67f255f36008bbd4b05cfcaeb47504f0";
-const TEXT_MODEL_REVISION: &str = "464939d43cb34b53be3414f1157599e3986a9a31";
+const TEXT_MODEL_REVISION: &str = "a363c67cc2ef29f6f3c81fab976a8e47d3da2321";
 const TOKENIZER_REVISION: &str = OPENCLIP_MODEL_REVISION;
 
 pub(super) const VISION_MODEL_SHA256: &str =
     "f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe";
 pub(super) const TEXT_MODEL_SHA256: &str =
-    "78099a5741c0c674c554d45a6e675abc04ef0b2eb52b4e8cec81bc370f340c74";
+    "613d19de6184fc323d0d09b4c69001567233cf000c551ab5d48edce2f423f265";
 const TOKENIZER_SHA256: &str = "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85";
 const VISION_MODEL_SIZE: u64 = 118_843_779;
-const TEXT_MODEL_SIZE: u64 = 141_420_347;
+const TEXT_MODEL_SIZE: u64 = 255_247_120;
 const TOKENIZER_SIZE: u64 = 2_224_081;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +70,7 @@ const TEXT_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP text model",
     repository: "udayjjw/visiongrep",
     revision: TEXT_MODEL_REVISION,
-    file: "textual-dynamic-int8-full.onnx",
+    file: "textual-dynamic-fp32.onnx",
     sha256: TEXT_MODEL_SHA256,
     size: TEXT_MODEL_SIZE,
 };
@@ -110,7 +110,7 @@ impl ModelPaths {
     pub(super) fn in_dir(model_dir: &Path) -> Self {
         Self {
             vision_model: model_dir.join("datacomp_vision_int8.onnx"),
-            text_model: model_dir.join("datacomp_text_int8.onnx"),
+            text_model: model_dir.join("datacomp_text_dynamic.onnx"),
             tokenizer: model_dir.join("datacomp_tokenizer.json"),
         }
     }
@@ -535,7 +535,7 @@ mod tests {
             ),
             (
                 TEXT_MODEL,
-                "https://huggingface.co/udayjjw/visiongrep/resolve/464939d43cb34b53be3414f1157599e3986a9a31/textual-dynamic-int8-full.onnx",
+                "https://huggingface.co/udayjjw/visiongrep/resolve/a363c67cc2ef29f6f3c81fab976a8e47d3da2321/textual-dynamic-fp32.onnx",
             ),
             (
                 TOKENIZER,
@@ -555,7 +555,7 @@ mod tests {
             VISION_MODEL.revision, VISION_MODEL.sha256,
         );
         let query = format!(
-            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};quant=dynamic-int8-v1;tokenizer_sha256={};tokens=openclip-77-trim-eot",
+            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};tokenizer_sha256={};tokens=openclip-77-trim-eot",
             TEXT_MODEL.revision, TEXT_MODEL.sha256, TOKENIZER.sha256,
         );
 

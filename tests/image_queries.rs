@@ -207,6 +207,6 @@ fn image_query_end_to_end() {
     assert!(failed_reindex.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed_reindex.stderr).contains("failed to decode image"));
     assert_eq!(indexed_embeddings(&index), preserved);
-    assert!(!models.join("datacomp_text_int8.onnx").exists());
+    assert!(!models.join("datacomp_text_dynamic.onnx").exists());
     assert!(!models.join("datacomp_tokenizer.json").exists());
 }

@@ -404,7 +404,7 @@ const N = [
     rows: [["Search lifetime", "Drops vision before loading text to cap peak memory (one-shot runs)"], ["Process lifetime", "Keeps both loaded (shared server)"], ["Lock order", "Index file lock first, then a model mutex"]] },
   { id: "artifacts", L: "mdl", x: C, y: 650, w: 220, h: 90, t: "model/artifacts.rs", s: ["pinned URLs · SHA-256", ".verified.json manifests"], file: "src/model/artifacts.rs", algo: "algo-artifacts",
     what: "Installs and verifies the three pinned model files under $XDG_CACHE_HOME/visiongrep/models.",
-    rows: [["Files", "datacomp_vision_int8.onnx (118.8 MB) · datacomp_text_int8.onnx (141.4 MB) · datacomp_tokenizer.json (2.2 MB)"], ["Fast mode", "A manifest tied to the file's identity skips hashing"], ["Download", "Streams to a sibling temp file, checks Content-Length, size and SHA-256, then renames. A partial file is never visible."]] },
+    rows: [["Files", "datacomp_vision_int8.onnx (118.8 MB) · datacomp_text_dynamic.onnx (255.2 MB) · datacomp_tokenizer.json (2.2 MB)"], ["Fast mode", "A manifest tied to the file's identity skips hashing"], ["Download", "Streams to a sibling temp file, checks Content-Length, size and SHA-256, then renames. A partial file is never visible."]] },
   { id: "scan", L: "idx", x: D, y: 30, w: 200, h: 80, t: "index/scan.rs", s: ["walkdir, no symlinks", "sorted by raw bytes"], file: "src/index/scan.rs",
     what: "Recursively discovers supported images and snapshots the metadata used for change detection.",
     rows: [["SearchRoot", "<code>filesystem_path</code> (canonical) for I/O and <code>display_path</code> (as you typed it) for output"], ["ImageFile", "<code>{relative_path, mtime_ns, size}</code>"], ["Order", "Sorted by native path bytes, the same order as SQLite BLOBs, so reconciliation is one merge walk"]] },
@@ -432,7 +432,7 @@ const N = [
   { id: "pillow", L: "emb", x: E, y: 490, w: 190, h: 80, t: "pillow_resize.rs", s: ["Pillow bicubic port", "22-bit fixed point"], file: "src/pillow_resize.rs", algo: "algo-crop",
     what: "A faithful port of Pillow 12.3.0's Resample.c so embeddings match OpenCLIP's Python reference to within float noise.",
     rows: [["Method", "Separable passes, horizontal then vertical; support 2.0; integer coefficients with 22 precision bits and half-up rounding"], ["Why", "The image crate's filters differ slightly, which shifts scores against golden vectors"]] },
-  { id: "hf", L: "ext", x: E, y: 650, w: 190, h: 90, dashed: true, t: "Hugging Face", s: ["pinned revisions", "~265 MB once"],
+  { id: "hf", L: "ext", x: E, y: 650, w: 190, h: 90, dashed: true, t: "Hugging Face", s: ["pinned revisions", "~375 MB once"],
     what: "Where the three artifacts are fetched on first use, over rustls HTTPS (reqwest blocking). After that VisionGrep works offline.",
     rows: [["Repos", "udayjjw/visiongrep (INT8 vision and text), laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K (tokenizer)"]] },
 ];
@@ -698,7 +698,7 @@ function renderIntro() {
   <dl>
     <dt>The shape of it</dt><dd>A thin CLI hands off to a shared background server. One orchestration layer drives the SQLite index, lazy CLIP sessions and a ranker. Each search re-discovers the folder and embeds only what changed.</dd>
     <dt>Fastest path</dt><dd>A repeated text query on a warm server loads no model: the query vector comes from SQLite and ranking is a pass of dot products. It takes a few milliseconds.</dd>
-    <dt>Slowest path</dt><dd>The first run: about 265 MB of downloads, graph optimization, then 8-image vision batches.</dd>
+    <dt>Slowest path</dt><dd>The first run: about 375 MB of downloads, graph optimization, then 8-image vision batches.</dd>
   </dl>
   <p class="hint" style="margin-top:12px">Tip: click a layer in the legend to focus it.</p>`;
 }
@@ -900,7 +900,7 @@ ladder("gcBtns", "gcLadder", [
   const btns = document.getElementById("lifeBtns"), lanes = document.getElementById("lanes"), note = document.getElementById("lifeNote");
   const modes = [
     { name: "One-shot search (Search)", rows: [["vision", [[0, 52, "VisionSession · ingest 8-batches", "mdl"]]], ["text", [[54, 100, "TextSession", "mdl"]]], ["work", [[0, 52, "embed changed images", "idx"], [54, 86, "embed query", "app"], [87, 100, "rank", "emb"]]]],
-      note: "with_text sets the vision slot to None before taking the text lock, so the process never holds both sessions (≈120 MB and ≈140 MB of INT8 weights, plus ORT arenas)." },
+      note: "with_text sets the vision slot to None before taking the text lock, so the process never holds both sessions (≈120 MB of INT8 and ≈255 MB of FP32 weights, plus ORT arenas)." },
     { name: "Shared server (Process)", rows: [["vision", [[22, 100, "VisionSession · kept warm", "mdl"]]], ["text", [[0, 100, "TextSession · preloaded at start", "mdl"]]], ["work", [[0, 20, "idle", "ext"], [22, 50, "req A: index photos/", "idx"], [52, 66, "req B", "app"], [68, 82, "req C", "app"], [84, 100, "idle → exit at 10 min", "ext"]]]],
       note: "The server holds both sessions (about 400–600 MiB) so later requests from any folder skip model load. Two requests on the same index queue on its file lock; different folders run in parallel." },
   ];

@@ -64,7 +64,7 @@ per test. On the first run both OS jobs may download a set because they cannot s
 
 The manually triggered model-contract workflow also runs these E2Es. Its optional
 `include_download_test` input additionally exercises a genuinely empty model cache. Run that test
-locally with network access (about 265 MB):
+locally with network access (about 375 MB):
 
 ```sh
 cargo test --release --test text_queries \
