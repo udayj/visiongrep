@@ -3,17 +3,22 @@
 mod heic_macos;
 mod raw;
 
-use std::io::{BufRead, Cursor, Seek};
+use std::io::{BufRead, Cursor, Read, Seek};
 use std::path::Path;
 
+use image::error::DecodingError;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader};
+use image::{
+    DynamicImage, GrayImage, ImageDecoder, ImageError, ImageFormat, ImageReader, RgbImage,
+};
+use jpeg_decoder::{CodingProcess, Decoder, PixelFormat};
 
 use crate::embedding::{IMAGE_SIZE, resized_dimensions};
 use crate::error::ImagePreparationError;
 
 const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 const MAX_IMAGE_WORKING_BYTES: u64 = 512 * 1024 * 1024;
+const MIN_JPEG_SHORT_EDGE: u32 = 2 * IMAGE_SIZE;
 const RGB_CHANNELS: u64 = 3;
 const PREPROCESSED_RGB_BYTES: u64 = (IMAGE_SIZE as u64).pow(2) * RGB_CHANNELS;
 const INPUT_TENSOR_BYTES: u64 = PREPROCESSED_RGB_BYTES * 4;
@@ -48,16 +53,101 @@ pub(crate) fn load_image(path: &Path) -> Result<DynamicImage, ImagePreparationEr
             let reader = ImageReader::open(path)
                 .and_then(ImageReader::with_guessed_format)
                 .map_err(|source| decode_error(path, source.into()))?;
+            if reader.format() == Some(ImageFormat::Jpeg) {
+                return decode_jpeg(path, reader.into_inner(), None);
+            }
             decode_image(path, reader, None)
         }
         ImageKind::Raw => {
             let preview = raw::read_preview(path)?;
-            let reader = ImageReader::with_format(Cursor::new(preview.jpeg), ImageFormat::Jpeg);
-            decode_image(path, reader, preview.orientation)
+            decode_jpeg(path, Cursor::new(preview.jpeg), preview.orientation)
         }
         #[cfg(target_os = "macos")]
         ImageKind::Heic => heic_macos::load_heic(path),
     }
+}
+
+fn jpeg_scale_denominator(width: u16, height: u16) -> u16 {
+    let short_edge = width.min(height);
+    [8, 4, 2]
+        .into_iter()
+        .find(|&denominator| u32::from(short_edge.div_ceil(denominator)) >= MIN_JPEG_SHORT_EDGE)
+        .unwrap_or(1)
+}
+
+fn decode_jpeg(
+    path: &Path,
+    mut input: impl BufRead + Seek,
+    container_orientation: Option<Orientation>,
+) -> Result<DynamicImage, ImagePreparationError> {
+    if let Some(image) = try_decode_reduced_jpeg(path, &mut input, container_orientation)? {
+        return Ok(image);
+    }
+
+    input
+        .rewind()
+        .map_err(|source| decode_error(path, source.into()))?;
+    let reader = ImageReader::with_format(input, ImageFormat::Jpeg);
+    decode_image(path, reader, container_orientation)
+}
+
+fn try_decode_reduced_jpeg(
+    path: &Path,
+    input: impl Read,
+    container_orientation: Option<Orientation>,
+) -> Result<Option<DynamicImage>, ImagePreparationError> {
+    let invalid_jpeg = || {
+        let source = DecodingError::from_format_hint(ImageFormat::Jpeg.into());
+        decode_error(path, ImageError::Decoding(source))
+    };
+    let mut decoder = Decoder::new(input);
+    // The full decoder accepts some JPEGs that the reduced decoder rejects.
+    if decoder.read_info().is_err() {
+        return Ok(None);
+    }
+    let info = decoder.info().ok_or_else(invalid_jpeg)?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    let pixel_bytes = info.pixel_format.pixel_bytes() as u64;
+    let decoded_bytes = u64::from(width) * u64::from(height) * pixel_bytes;
+    check_dimensions(path, width, height, decoded_bytes)?;
+
+    let denominator = jpeg_scale_denominator(info.width, info.height);
+    // Lossless JPEG has no DCT blocks to scale.
+    if denominator == 1
+        || !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
+        || info.coding_process == CodingProcess::Lossless
+    {
+        return Ok(None);
+    }
+
+    let Ok((width, height)) = decoder.scale(
+        info.width.div_ceil(denominator),
+        info.height.div_ceil(denominator),
+    ) else {
+        return Ok(None);
+    };
+    let (width, height) = (u32::from(width), u32::from(height));
+    let decoded_bytes = u64::from(width) * u64::from(height) * pixel_bytes;
+    check_working_size(path, width, height, decoded_bytes)?;
+
+    let Ok(pixels) = decoder.decode() else {
+        return Ok(None);
+    };
+    let rgb = if info.pixel_format == PixelFormat::L8 {
+        let grayscale = GrayImage::from_raw(width, height, pixels).ok_or_else(invalid_jpeg)?;
+        DynamicImage::ImageLuma8(grayscale).into_rgb8()
+    } else {
+        RgbImage::from_raw(width, height, pixels).ok_or_else(invalid_jpeg)?
+    };
+    let mut image = DynamicImage::ImageRgb8(rgb);
+    let orientation = decoder
+        .exif_data()
+        .and_then(Orientation::from_exif_chunk)
+        .or(container_orientation)
+        .unwrap_or(Orientation::NoTransforms);
+    image.apply_orientation(orientation);
+    Ok(Some(image))
 }
 
 /// Inspects dimensions and working memory requirements before decoding pixels.
@@ -166,9 +256,132 @@ fn estimate_working_bytes(width: u32, height: u32, decoded_bytes: u64, pixel_cou
 #[cfg(test)]
 mod tests {
     use image::codecs::gif::GifEncoder;
-    use image::{Frame, Rgba, RgbaImage};
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{
+        ExtendedColorType, Frame, GenericImageView, ImageEncoder, Luma, Rgb, Rgba, RgbaImage,
+    };
+
+    use crate::embedding::prepare_image;
 
     use super::*;
+
+    #[test]
+    fn jpeg_scale_keeps_at_least_512_pixels_on_the_short_edge() {
+        for (short, denominator) in [
+            (511, 1),
+            (1022, 1),
+            (1023, 2),
+            (1024, 2),
+            (2044, 2),
+            (2047, 4),
+            (2048, 4),
+            (4088, 4),
+            (4095, 8),
+            (4096, 8),
+            (8000, 8),
+        ] {
+            assert_eq!(jpeg_scale_denominator(9000, short), denominator);
+            assert_eq!(jpeg_scale_denominator(short, 9000), denominator);
+        }
+    }
+
+    #[test]
+    fn large_jpeg_decodes_at_reduced_size_and_keeps_preprocessed_tensor_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.jpg");
+        save_jpeg_gradient(&path, 3001, 2047);
+        assert_eq!(load_image(&path).unwrap().dimensions(), (751, 512));
+
+        let full = decode_image(&path, ImageReader::open(&path).unwrap(), None).unwrap();
+        // Keep the full-decode pixels intact when feeding them to the normal preprocessing path.
+        let full_path = dir.path().join("full.png");
+        full.save(&full_path).unwrap();
+        let full = prepare_image(&full_path, false).unwrap().values;
+        let reduced = prepare_image(&path, false).unwrap().values;
+        assert_eq!(reduced.len(), 3 * 256 * 256);
+        assert_eq!(reduced.len(), full.len());
+        let mean_difference = reduced
+            .iter()
+            .zip(&full)
+            .map(|(a, b)| f64::from((a - b).abs()))
+            .sum::<f64>()
+            / f64::from(u32::try_from(full.len()).unwrap());
+        // 0.012 normalized units is less than one RGB code value on average.
+        assert!(
+            mean_difference < 0.012,
+            "mean tensor difference: {mean_difference}"
+        );
+    }
+
+    #[test]
+    fn small_jpeg_matches_full_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.jpg");
+        save_jpeg_gradient(&path, 800, 600);
+        let full = decode_image(&path, ImageReader::open(&path).unwrap(), None).unwrap();
+        assert_eq!(load_image(&path).unwrap(), full);
+    }
+
+    #[test]
+    fn truncated_large_jpeg_falls_back_to_full_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated.jpg");
+        save_jpeg_gradient(&path, 3000, 2000);
+        let mut jpeg = std::fs::read(&path).unwrap();
+        jpeg.truncate(jpeg.len() * 4 / 5);
+        std::fs::write(&path, jpeg).unwrap();
+
+        assert_eq!(load_image(&path).unwrap().dimensions(), (3000, 2000));
+    }
+
+    fn save_jpeg_gradient(path: &Path, width: u32, height: u32) {
+        RgbImage::from_fn(width, height, |x, y| {
+            let red = (255 * x / width) as u8;
+            let green = (255 * y / height) as u8;
+            let blue = u16::midpoint(u16::from(red), u16::from(green)) as u8;
+            Rgb([red, green, blue])
+        })
+        .save(path)
+        .unwrap();
+    }
+
+    #[test]
+    fn reduced_grayscale_jpeg_orientation_prefers_exif_over_container() {
+        let gray = GrayImage::from_fn(1401, 1023, |x, y| Luma([((x + y) / 10) as u8]));
+        let encode = |exif: Option<&[u8]>| {
+            let mut jpeg = Vec::new();
+            let mut encoder = JpegEncoder::new(&mut jpeg);
+            if let Some(exif) = exif {
+                encoder.set_exif_metadata(exif.to_vec()).unwrap();
+            }
+            encoder
+                .encode(
+                    gray.as_raw(),
+                    gray.width(),
+                    gray.height(),
+                    ExtendedColorType::L8,
+                )
+                .unwrap();
+            jpeg
+        };
+        let path = Path::new("preview.jpg");
+        let untagged = encode(None);
+        let original = decode_jpeg(path, Cursor::new(&untagged), None).unwrap();
+        assert_eq!(original.dimensions(), (701, 512));
+        assert_eq!(original.color(), image::ColorType::Rgb8);
+        let rotated = original.rotate90();
+        let fallback = decode_jpeg(path, Cursor::new(&untagged), Some(Orientation::Rotate90));
+        assert_eq!(fallback.unwrap(), rotated);
+
+        // Big-endian TIFF header and one IFD entry for orientation 6 (rotate 90°).
+        let exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let tagged = decode_jpeg(
+            path,
+            Cursor::new(encode(Some(exif))),
+            Some(Orientation::Rotate180),
+        );
+        assert_eq!(tagged.unwrap(), rotated);
+    }
 
     #[test]
     fn classifies_extensions_case_insensitively() {
