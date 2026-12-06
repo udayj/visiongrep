@@ -129,8 +129,9 @@ Never pass `--reindex`.
 ## Automatic shared server
 
 Ordinary searches, `index`, and `--reindex` start a background server on demand. One server per
-user, cache directory, and VisionGrep binary shares its loaded models across folders. The server
-uses about 400–600 MiB with both models loaded and exits after 10 minutes without requests.
+user, cache directory, and VisionGrep binary shares its loaded models and up to 1,024 text query
+embeddings across folders. The server uses about 400–600 MiB with both models loaded and exits
+after 10 minutes without requests.
 Run `visiongrep server stop` to request shutdown. Active requests finish before the server exits.
 To run it in the foreground, use `visiongrep server run`.
 
@@ -142,6 +143,11 @@ cannot reach the server.
 shared server reports the server's phases plus connection and socket transport time, and its
 `environment.execution` records `"mode": "shared_server"` and whether each model session was
 already loaded. Add `--no-server` to time an in-process run.
+
+For text searches, `environment.query_cache_state` reports `memory_hit` for the in-memory cache,
+`hit` for SQLite, `miss` when the text model runs, or `not_applicable` when no query
+embedding is needed. During ordinary searches, the server saves newly computed query embeddings
+to SQLite after sending the response, so the write is outside the timing report.
 
 ## Index cache and reindexing
 

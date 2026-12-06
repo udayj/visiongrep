@@ -19,9 +19,10 @@ pub(crate) enum ResolvedQuery<'a> {
 }
 
 /// A query embedding and its candidates after applying query-specific exclusions.
-pub(super) struct PreparedQuery {
+pub(super) struct PreparedQuery<'a> {
     pub(super) embedding: NormalizedEmbedding,
     pub(super) images: Vec<ImageRecord>,
+    pub(super) text_to_persist: Option<&'a str>,
 }
 
 impl Query {
@@ -46,7 +47,7 @@ impl Query {
     }
 }
 
-impl ResolvedQuery<'_> {
+impl<'a> ResolvedQuery<'a> {
     /// Obtains a query embedding and removes the query image from the candidates.
     ///
     /// Candidates must reflect the current corpus. The optional index caches text queries only;
@@ -56,21 +57,23 @@ impl ResolvedQuery<'_> {
         self,
         root: &SearchRoot,
         mut images: Vec<ImageRecord>,
-        index: Option<&mut ImageIndex>,
+        index: Option<&ImageIndex>,
         models: &Models,
         on_event: &mut impl FnMut(ArtifactEvent),
         timing: &mut TimingRecorder,
-    ) -> Result<Option<PreparedQuery>, VisionGrepError> {
-        let embedding = match self {
+    ) -> Result<Option<PreparedQuery<'a>>, VisionGrepError> {
+        let (embedding, text_to_persist) = match self {
             Self::Text(text) => {
                 if images.is_empty() {
                     return Ok(None);
                 }
-                prepare_text(text, index, models, on_event, timing)?
+                let (embedding, needs_persisting) =
+                    prepare_text(text, index, models, on_event, timing)?;
+                (embedding, needs_persisting.then_some(text))
             }
             Self::Image(path) => {
                 timing.set_query_cache_state(CacheState::NotApplicable);
-                match take_query_image(root, &path, &mut images) {
+                let embedding = match take_query_image(root, &path, &mut images) {
                     Some(embedding) => {
                         if index.is_some() {
                             timing.set_query_cache_state(CacheState::Hit);
@@ -88,44 +91,47 @@ impl ResolvedQuery<'_> {
                             embed_prepared_image(prepared, session, timing)
                         })?
                     }
-                }
+                };
+                (embedding, None)
             }
         };
 
-        Ok(Some(PreparedQuery { embedding, images }))
+        Ok(Some(PreparedQuery {
+            embedding,
+            images,
+            text_to_persist,
+        }))
     }
 }
 
 fn prepare_text(
     text: &str,
-    index: Option<&mut ImageIndex>,
+    index: Option<&ImageIndex>,
     models: &Models,
     on_event: &mut impl FnMut(ArtifactEvent),
     timing: &mut TimingRecorder,
-) -> Result<NormalizedEmbedding, VisionGrepError> {
-    match &index {
-        Some(index) => {
-            let lookup_started = timing.start();
-            let cached = index.query_embedding(text)?;
-            timing.record(Phase::QueryCacheLookup, lookup_started);
-            if let Some(embedding) = cached {
-                timing.set_query_cache_state(CacheState::Hit);
-                return Ok(embedding);
-            }
-            timing.set_query_cache_state(CacheState::Miss);
+) -> Result<(NormalizedEmbedding, bool), VisionGrepError> {
+    if let Some(embedding) = models.cached_query_embedding(text) {
+        timing.set_query_cache_state(CacheState::MemoryHit);
+        return Ok((embedding, false));
+    }
+    if let Some(index) = index {
+        let lookup_started = timing.start();
+        let cached = index.query_embedding(text)?;
+        timing.record(Phase::QueryCacheLookup, lookup_started);
+        if let Some(embedding) = cached {
+            models.remember_query_embedding(text, &embedding);
+            timing.set_query_cache_state(CacheState::Hit);
+            return Ok((embedding, false));
         }
-        None => timing.set_query_cache_state(CacheState::NotApplicable),
     }
 
+    timing.set_query_cache_state(CacheState::Miss);
     let embedding = models.with_text(on_event, timing, |session, timing| {
         embed_text(text, session, timing)
     })?;
-    if let Some(index) = index {
-        let write_started = timing.start();
-        index.upsert_query_embedding(text, &embedding)?;
-        timing.record(Phase::QueryCacheWrite, write_started);
-    }
-    Ok(embedding)
+    models.remember_query_embedding(text, &embedding);
+    Ok((embedding, index.is_some()))
 }
 
 fn take_query_image(
@@ -151,12 +157,83 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     use super::*;
-    use crate::model::ArtifactVerification;
+    use crate::index::IndexLocation;
+    use crate::model::{ArtifactVerification, embedding_contract, timing_metadata};
 
     fn embedding() -> NormalizedEmbedding {
         let mut values = vec![0.0; crate::embedding::EMBEDDING_DIM];
         values[0] = 1.0;
         NormalizedEmbedding::from_model_output(values).unwrap()
+    }
+
+    fn open_index(root: &Path) -> (IndexLocation, ImageIndex) {
+        let root = root.canonicalize().unwrap();
+        let location = IndexLocation::resolve(&root, None).unwrap();
+        let index = ImageIndex::open(
+            &location,
+            &root,
+            embedding_contract(),
+            || {},
+            &mut TimingRecorder::disabled(timing_metadata()),
+        )
+        .unwrap();
+        (location, index)
+    }
+
+    #[test]
+    fn text_memory_hit_skips_sqlite_with_or_without_an_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let (location, index) = open_index(directory.path());
+        let models = Models::new(ArtifactVerification::Fast);
+        let expected = embedding();
+        models.remember_query_embedding("robot", &expected);
+
+        for index in [Some(&index), None] {
+            let mut timing = TimingRecorder::new(true, timing_metadata());
+            let (actual, needs_persisting) = prepare_text(
+                "robot",
+                index,
+                &models,
+                &mut |_| panic!("text query is cached in memory"),
+                &mut timing,
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+            assert!(!needs_persisting);
+            assert_eq!(timing.phase_invocations(Phase::QueryCacheLookup), 0);
+            let served = serde_json::to_value(timing.into_served().unwrap()).unwrap();
+            assert_eq!(served["query_cache_state"], "memory_hit");
+        }
+
+        let connection = rusqlite::Connection::open(location.path()).unwrap();
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM queries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn text_sqlite_hit_populates_the_memory_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, mut index) = open_index(directory.path());
+        let models = Models::new(ArtifactVerification::Fast);
+        let expected = embedding();
+        index.upsert_query_embedding("robot", &expected).unwrap();
+
+        let mut timing = TimingRecorder::new(true, timing_metadata());
+        let (actual, needs_persisting) = prepare_text(
+            "robot",
+            Some(&index),
+            &models,
+            &mut |_| panic!("text query is cached in SQLite"),
+            &mut timing,
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert!(!needs_persisting);
+        assert_eq!(models.cached_query_embedding("robot"), Some(expected));
+        let served = serde_json::to_value(timing.into_served().unwrap()).unwrap();
+        assert_eq!(served["query_cache_state"], "hit");
     }
 
     #[test]

@@ -487,6 +487,10 @@ fn one_server_searches_two_folders_with_client_relative_paths() {
     fs::create_dir(&other).unwrap();
     assert!(fixture.seed_cached_image(std::ffi::OsStr::new("first.png")));
     assert!(fixture.seed_cached_image_in(&other, std::ffi::OsStr::new("second.png")));
+    Connection::open(other.join(".visiongrep.db"))
+        .unwrap()
+        .execute("DELETE FROM queries", [])
+        .unwrap();
     let _server = fixture.start_server();
     let first = fixture.search(&["--paths-only"]);
     let second = fixture
@@ -495,6 +499,7 @@ fn one_server_searches_two_folders_with_client_relative_paths() {
             QUERY,
             "./other",
             "--paths-only",
+            "--timing",
             "--index-path",
             "other/.visiongrep.db",
         ])
@@ -504,6 +509,13 @@ fn one_server_searches_two_folders_with_client_relative_paths() {
     assert_status(&second, 0);
     assert_eq!(first.stdout, b"./photos/first.png\n");
     assert_eq!(second.stdout, b"./other/second.png\n");
+    let timing: serde_json::Value = serde_json::from_slice(&second.stderr).unwrap();
+    assert_eq!(timing["environment"]["execution"]["mode"], "shared_server");
+    assert_eq!(timing["environment"]["query_cache_state"], "memory_hit");
+    let phases = phase_names(&timing);
+    assert!(!phases.contains(&"query_cache_lookup"));
+    assert!(!phases.contains(&"query_cache_write"));
+    assert!(!phases.contains(&"text_inference"));
 }
 
 #[test]
@@ -580,6 +592,7 @@ fn reindex_and_search_serialize_in_and_out_of_the_server() {
     RgbImage::from_pixel(16, 16, Rgb([240, 20, 30]))
         .save(fixture.corpus.join("red.png"))
         .unwrap();
+    let _server = fixture.start_server();
     let served = fixture.search(&["--json", "--threshold", "-1"]);
     let one_shot = fixture.search(&["--json", "--threshold", "-1", "--no-server"]);
     assert_status(&served, 0);
@@ -595,10 +608,11 @@ fn reindex_and_search_serialize_in_and_out_of_the_server() {
     assert!(indexed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&indexed.stderr).contains("Indexed 1 images"));
 
-    for (rebuild_mode, search_mode) in [
-        (&[][..], &[][..]),
-        (&["--no-server"][..], &[][..]),
-        (&["--no-server"][..], &["--no-server"][..]),
+    // The warm server can rebuild using its cached query without inserting a row.
+    for (rebuild_mode, search_mode, query_rows) in [
+        (&[][..], &[][..], 0),
+        (&["--no-server"][..], &[][..], 1),
+        (&["--no-server"][..], &["--no-server"][..], 1),
     ] {
         let rebuild = fixture
             .search_command(&["--reindex", "--threshold", "-1"])
@@ -623,13 +637,13 @@ fn reindex_and_search_serialize_in_and_out_of_the_server() {
                 .unwrap(),
             "ok"
         );
-        for table in ["images", "queries"] {
+        for (table, expected) in [("images", 1), ("queries", query_rows)] {
             let rows: i64 = connection
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                     row.get(0)
                 })
                 .unwrap();
-            assert_eq!(rows, 1);
+            assert_eq!(rows, expected);
         }
     }
 }

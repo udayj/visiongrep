@@ -2,6 +2,7 @@ mod artifacts;
 mod graph_cache;
 mod runtime;
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use artifacts::ModelPaths;
@@ -11,8 +12,33 @@ pub(crate) use artifacts::{
 };
 pub(crate) use runtime::{TextSession, VisionSession};
 
+use crate::embedding::NormalizedEmbedding;
 use crate::error::VisionGrepError;
 use crate::timing::{ModelSessionStates, Phase, SessionState, TimingRecorder};
+
+const QUERY_CACHE_CAPACITY: usize = 1024;
+
+#[derive(Default)]
+struct QueryEmbeddingCache {
+    embeddings: HashMap<String, NormalizedEmbedding>,
+    insertion_order: VecDeque<String>,
+}
+
+impl QueryEmbeddingCache {
+    fn insert(&mut self, text: &str, embedding: &NormalizedEmbedding) {
+        if let Some(cached) = self.embeddings.get_mut(text) {
+            cached.clone_from(embedding);
+            return;
+        }
+        if self.embeddings.len() == QUERY_CACHE_CAPACITY
+            && let Some(oldest) = self.insertion_order.pop_front()
+        {
+            self.embeddings.remove(&oldest);
+        }
+        self.embeddings.insert(text.to_owned(), embedding.clone());
+        self.insertion_order.push_back(text.to_owned());
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum SessionLifetime {
@@ -26,6 +52,8 @@ pub(crate) struct Models {
     // When both are needed, acquire the index file lock before either model lock.
     vision: Mutex<Option<VisionSession>>,
     text: Mutex<Option<TextSession>>,
+    // A server's text model stays fixed for the life of the process.
+    query_cache: Mutex<QueryEmbeddingCache>,
     lifetime: SessionLifetime,
 }
 
@@ -42,7 +70,18 @@ impl Models {
             verification,
             vision: Mutex::new(None),
             text: Mutex::new(None),
+            query_cache: Mutex::default(),
             lifetime,
+        }
+    }
+
+    pub(crate) fn cached_query_embedding(&self, text: &str) -> Option<NormalizedEmbedding> {
+        self.query_cache.lock().ok()?.embeddings.get(text).cloned()
+    }
+
+    pub(crate) fn remember_query_embedding(&self, text: &str, embedding: &NormalizedEmbedding) {
+        if let Ok(mut cache) = self.query_cache.lock() {
+            cache.insert(text, embedding);
         }
     }
 
@@ -168,6 +207,32 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn query_cache_evicts_in_insertion_order_and_keeps_one_entry_per_key() {
+        let mut cache = QueryEmbeddingCache::default();
+        let embedding =
+            NormalizedEmbedding::from_model_output(vec![1.0; crate::embedding::EMBEDDING_DIM])
+                .unwrap();
+
+        assert!(!cache.embeddings.contains_key("oldest"));
+        cache.insert("oldest", &embedding);
+        assert_eq!(cache.embeddings.get("oldest"), Some(&embedding));
+        for query in 1..QUERY_CACHE_CAPACITY {
+            cache.insert(&query.to_string(), &embedding);
+        }
+
+        cache.insert("oldest", &embedding);
+        assert_eq!(cache.embeddings.len(), QUERY_CACHE_CAPACITY);
+        assert_eq!(cache.insertion_order.len(), QUERY_CACHE_CAPACITY);
+        assert_eq!(cache.embeddings.get("oldest"), Some(&embedding));
+
+        cache.insert("newest", &embedding);
+        assert!(!cache.embeddings.contains_key("oldest"));
+        assert_eq!(cache.embeddings.get("1"), Some(&embedding));
+        assert_eq!(cache.embeddings.get("newest"), Some(&embedding));
+        assert_eq!(cache.embeddings.len(), QUERY_CACHE_CAPACITY);
+    }
 
     #[test]
     fn preload_text_skips_missing_or_unverified_artifacts() {

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use query::PreparedQuery;
 pub(crate) use query::{Query, ResolvedQuery};
 
+use crate::embedding::NormalizedEmbedding;
 use crate::error::VisionGrepError;
 use crate::index::{
     ImageFile, ImageIndex, IndexLocation, IngestEvent, SearchRoot, discover_images, embed_images,
@@ -100,13 +101,36 @@ struct SearchOptions {
     cache_mode: CacheMode,
 }
 
+pub(crate) struct SearchOutcome {
+    pub(crate) results: Vec<SearchResult>,
+    pub(crate) pending_query_write: Option<PendingQueryWrite>,
+}
+
+pub(crate) struct PendingQueryWrite {
+    index: ImageIndex,
+    text: String,
+    embedding: NormalizedEmbedding,
+}
+
+impl PendingQueryWrite {
+    pub(crate) fn persist(mut self) -> Result<(), VisionGrepError> {
+        self.index
+            .upsert_query_embedding(&self.text, &self.embedding)
+    }
+}
+
+struct RankedQuery<'a> {
+    results: Vec<SearchResult>,
+    embedding_to_persist: Option<(&'a str, NormalizedEmbedding)>,
+}
+
 /// Coordinates one search and reports progress without depending on terminal presentation.
 pub(crate) fn search_with_models(
     request: &SearchRequest,
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
-) -> Result<Vec<SearchResult>, VisionGrepError> {
+) -> Result<SearchOutcome, VisionGrepError> {
     let path_started = timing.start();
     let root = resolve_root(&request.path)?;
     let query = request.query.resolve()?;
@@ -118,7 +142,10 @@ pub(crate) fn search_with_models(
         cache_mode: request.cache_mode,
     };
     if request.cache_mode == CacheMode::Disabled {
-        return search_without_cache(&root, query, options, models, on_event, timing);
+        return Ok(SearchOutcome {
+            results: search_without_cache(&root, query, options, models, on_event, timing)?,
+            pending_query_write: None,
+        });
     }
 
     let location = IndexLocation::resolve(root.filesystem_path(), request.index_path.as_deref())?;
@@ -170,7 +197,7 @@ fn search_without_cache(
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    Ok(rank_query(prepared, options.top, options.threshold, timing))
+    Ok(rank_query(prepared, options, timing).results)
 }
 
 fn refresh_index(
@@ -243,7 +270,7 @@ fn search_cached(
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
-) -> Result<Vec<SearchResult>, VisionGrepError> {
+) -> Result<SearchOutcome, VisionGrepError> {
     timing.set_index_cache_state(if options.cache_mode == CacheMode::Reindex {
         CacheState::Reindexed
     } else if ImageIndex::exists(location) {
@@ -275,7 +302,7 @@ fn search_cached(
                 timing,
             )?;
         }
-        let results = search_index(
+        let ranked = search_index(
             root,
             query,
             options,
@@ -287,30 +314,46 @@ fn search_cached(
         let installation_started = timing.start();
         staged.install()?;
         timing.record(Phase::IndexInstallation, installation_started);
-        return Ok(results);
+        return Ok(SearchOutcome {
+            results: ranked.results,
+            pending_query_write: None,
+        });
     }
     refresh_index(root, &files, &mut index, models, on_event, timing)?;
-    let results = search_index(root, query, options, &mut index, models, on_event, timing)?;
+    let ranked = search_index(root, query, options, &mut index, models, on_event, timing)?;
+    if let Some((text, embedding)) = ranked.embedding_to_persist {
+        return Ok(SearchOutcome {
+            results: ranked.results,
+            pending_query_write: Some(PendingQueryWrite {
+                index,
+                text: text.to_owned(),
+                embedding,
+            }),
+        });
+    }
     // Closing the last connection checkpoints the write-ahead log and releases the index lock.
     let close_started = timing.start();
     drop(index);
     timing.record(Phase::IndexClose, close_started);
-    Ok(results)
+    Ok(SearchOutcome {
+        results: ranked.results,
+        pending_query_write: None,
+    })
 }
 
-fn search_index(
+fn search_index<'a>(
     root: &SearchRoot,
-    query: ResolvedQuery<'_>,
-    ranking: SearchOptions,
+    query: ResolvedQuery<'a>,
+    options: SearchOptions,
     index: &mut ImageIndex,
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
-) -> Result<Vec<SearchResult>, VisionGrepError> {
+) -> Result<RankedQuery<'a>, VisionGrepError> {
     let loading_started = timing.start();
     let image_records = index.all_embeddings(root.display_path())?;
     timing.record(Phase::CachedVectorLoadingDeserialization, loading_started);
-    let prepared = query.prepare(
+    let mut prepared = query.prepare(
         root,
         image_records,
         Some(index),
@@ -318,19 +361,36 @@ fn search_index(
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    Ok(rank_query(prepared, ranking.top, ranking.threshold, timing))
+    if options.cache_mode == CacheMode::Reindex
+        && let Some(prepared) = &mut prepared
+        && let Some(text) = prepared.text_to_persist.take()
+    {
+        let write_started = timing.start();
+        index.upsert_query_embedding(text, &prepared.embedding)?;
+        timing.record(Phase::QueryCacheWrite, write_started);
+    }
+    Ok(rank_query(prepared, options, timing))
 }
 
-fn rank_query(
-    prepared: Option<PreparedQuery>,
-    top: NonZeroUsize,
-    threshold: SimilarityThreshold,
+fn rank_query<'a>(
+    prepared: Option<PreparedQuery<'a>>,
+    options: SearchOptions,
     timing: &mut TimingRecorder,
-) -> Vec<SearchResult> {
+) -> RankedQuery<'a> {
     let Some(prepared) = prepared else {
-        return Vec::new();
+        return RankedQuery {
+            results: Vec::new(),
+            embedding_to_persist: None,
+        };
     };
-    Ranker::new(&prepared.embedding, top, threshold).rank(prepared.images, timing)
+    let results = Ranker::new(&prepared.embedding, options.top, options.threshold)
+        .rank(prepared.images, timing);
+    RankedQuery {
+        results,
+        embedding_to_persist: prepared
+            .text_to_persist
+            .map(|text| (text, prepared.embedding)),
+    }
 }
 
 pub(crate) fn resolve_root(path: &Path) -> Result<SearchRoot, VisionGrepError> {
@@ -365,7 +425,6 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::*;
-    use crate::embedding::NormalizedEmbedding;
 
     fn search(
         request: &SearchRequest,
@@ -373,7 +432,11 @@ mod tests {
         timing: &mut TimingRecorder,
     ) -> Result<Vec<SearchResult>, VisionGrepError> {
         let models = Models::new(request.artifact_verification());
-        search_with_models(request, &models, on_event, timing)
+        let outcome = search_with_models(request, &models, on_event, timing)?;
+        if let Some(write) = outcome.pending_query_write {
+            write.persist()?;
+        }
+        Ok(outcome.results)
     }
 
     fn write_image(path: &Path) {
@@ -603,6 +666,36 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn pending_query_write_persists_and_releases_the_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let location = IndexLocation::resolve(&root, None).unwrap();
+        let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let mut open = || {
+            ImageIndex::open(
+                &location,
+                &root,
+                embedding_contract(),
+                || panic!("index should be unlocked"),
+                &mut timing,
+            )
+            .unwrap()
+        };
+
+        let index = open();
+        assert!(index.query_embedding("robot").unwrap().is_none());
+        PendingQueryWrite {
+            index,
+            text: "robot".to_owned(),
+            embedding: embedding(),
+        }
+        .persist()
+        .unwrap();
+
+        assert_eq!(open().query_embedding("robot").unwrap(), Some(embedding()));
     }
 
     #[test]

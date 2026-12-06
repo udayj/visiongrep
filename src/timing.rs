@@ -67,6 +67,7 @@ pub(crate) enum CacheState {
     NotApplicable,
     Absent,
     Hit,
+    MemoryHit,
     Miss,
     Changed,
     Reindexed,
@@ -463,7 +464,7 @@ mod tests {
         let started = timing.start();
         timing.record(Phase::SimilarityScoring, started);
         timing.set_corpus_size(42);
-        timing.set_query_cache_state(CacheState::Hit);
+        timing.set_query_cache_state(CacheState::MemoryHit);
         timing.finish();
         let mut output = Vec::new();
 
@@ -472,7 +473,7 @@ mod tests {
 
         assert_eq!(report["schema_version"], 1);
         assert_eq!(report["environment"]["corpus_size"], 42);
-        assert_eq!(report["environment"]["query_cache_state"], "hit");
+        assert_eq!(report["environment"]["query_cache_state"], "memory_hit");
         assert_eq!(report["phases"][0]["phase"], "similarity_scoring");
         assert_eq!(report["environment"]["execution"]["mode"], "in_process");
     }
