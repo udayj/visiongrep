@@ -75,13 +75,18 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
         Some(results) => (results, None),
         None => {
             let models = Models::new(command.request.artifact_verification());
-            let results = search_with_models(
+            let outcome = search_with_models(
                 &command.request,
                 &models,
                 &mut |event| terminal.handle_event(event),
                 &mut timing,
             )?;
-            (results, Some(models))
+            if let Some(write) = outcome.pending_query_write {
+                let write_started = timing.start();
+                write.persist()?;
+                timing.record(Phase::QueryCacheWrite, write_started);
+            }
+            (outcome.results, Some(models))
         }
     };
     let status = ExitStatus::from_has_matches(!results.is_empty());

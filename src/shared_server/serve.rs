@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use super::address::{bind, socket_path};
 use super::protocol::{self, Request, Response, ResultItem, absolute_path, write_line};
 use crate::application::{
-    CacheMode, Query, SearchEvent, SearchRequest, prepare_index, search_with_models,
+    CacheMode, PendingQueryWrite, Query, SearchEvent, SearchRequest, prepare_index,
+    search_with_models,
 };
 use crate::error::VisionGrepError;
 use crate::model::{ArtifactVerification, Models, SessionLifetime};
@@ -196,11 +197,18 @@ fn handle_connection(
             write_error = write_line(&mut stream, &Response::Event(event.into())).err();
         }
     });
-    if let Some(error) = write_error {
-        return Err(error);
+    let (response, pending_query_write) =
+        result.unwrap_or_else(|error| (Response::Error(error.to_string()), None));
+    let sent = match write_error {
+        Some(error) => Err(error),
+        None => write_line(&mut stream, &response),
+    };
+    if let Some(write) = pending_query_write
+        && let Err(error) = write.persist()
+    {
+        eprintln!("visiongrep: {error}");
     }
-    let response = result.unwrap_or_else(|error| Response::Error(error.to_string()));
-    write_line(&mut stream, &response)
+    sent
 }
 
 fn execute(
@@ -209,7 +217,7 @@ fn execute(
     activity: &Activity,
     path: &Path,
     on_event: &mut impl FnMut(SearchEvent),
-) -> Result<Response, VisionGrepError> {
+) -> Result<(Response, Option<PendingQueryWrite>), VisionGrepError> {
     match request {
         Request::Search {
             target,
@@ -244,10 +252,11 @@ fn execute(
             if timing.is_enabled() {
                 timing.set_model_sessions(models.session_states());
             }
-            let results = search_with_models(&request, models, on_event, &mut timing)?;
+            let outcome = search_with_models(&request, models, on_event, &mut timing)?;
             // Converting results is response encoding, which the client reports as transport.
             let timing = timing.into_served();
-            let results = results
+            let results = outcome
+                .results
                 .into_iter()
                 .map(|result| {
                     let path = result
@@ -260,20 +269,19 @@ fn execute(
                     })
                 })
                 .collect::<Result<_, io::Error>>()?;
-            Ok(Response::Results { results, timing })
+            Ok((
+                Response::Results { results, timing },
+                outcome.pending_query_write,
+            ))
         }
         Request::Index(target) => {
             let (root, index) = target.into_paths()?;
-            Ok(Response::Indexed(prepare_index(
-                &root,
-                Some(&index),
-                models,
-                on_event,
-            )?))
+            let count = prepare_index(&root, Some(&index), models, on_event)?;
+            Ok((Response::Indexed(count), None))
         }
         Request::Stop => {
             activity.shut_down(path);
-            Ok(Response::Stopped)
+            Ok((Response::Stopped, None))
         }
     }
 }

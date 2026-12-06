@@ -88,7 +88,7 @@ Tests of internal Rust APIs use the production types directly; these E2Es test t
 | Text query, no index, models installed | Recursive discovery, results, persisted images/query, no downloads |
 | Text query, warm index | Repeated query uses no inference; novel query runs only text inference; warm search also works after removing models |
 | Changed corpus | Deleted image removed, modified image re-embedded, new image added, unchanged embedding preserved |
-| Reindex | Re-embeds unchanged images, replaces old query cache; failed text/image query preserves the previous database |
+| Reindex | Re-embeds unchanged images and saves newly inferred queries in the replacement index. Memory hits skip query writes. Failed text/image queries preserve the previous database. |
 | No cache | No index created; existing index remains byte-identical; even malformed SQLite is ignored |
 | External index | Relative path resolves from cwd, reuse and reindex work, no root-local index created; another root is rejected |
 | Output formats | JSON schema, finite descending scores, matching text/paths/NUL output, quiet stderr, paths with spaces, early pipe closure |
