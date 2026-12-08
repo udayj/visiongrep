@@ -78,6 +78,7 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
             let outcome = search_with_models(
                 &command.request,
                 &models,
+                None,
                 &mut |event| terminal.handle_event(event),
                 &mut timing,
             )?;

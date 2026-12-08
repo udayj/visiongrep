@@ -9,7 +9,8 @@ use crate::model::{ArtifactEvent, Models};
 use crate::timing::{Phase, TimingRecorder};
 
 use super::scan::{ImageFile, SearchRoot};
-use super::store::{ImageIndex, ImageRecord, ImageUpdate};
+use super::snapshot::IndexSnapshot;
+use super::store::{ImageIndex, ImageUpdate};
 
 pub(super) const INDEX_BATCH_SIZE: usize = 256;
 const VISION_BATCH_SIZE: usize = 8;
@@ -79,28 +80,25 @@ pub(crate) fn embed_images(
     models: &Models,
     on_event: &mut impl FnMut(IngestEvent),
     timing: &mut TimingRecorder,
-) -> Result<Vec<ImageRecord>, VisionGrepError> {
+) -> Result<IndexSnapshot, VisionGrepError> {
     start_ingestion(files.len(), models, on_event, timing)?;
     let result = (|| {
         if files.is_empty() {
-            return Ok(Vec::new());
+            return Ok(IndexSnapshot::default());
         }
         let pool = preprocessing_pool(files.len())?;
-        let mut records = Vec::with_capacity(files.len());
-        for files in files.chunks(VISION_BATCH_SIZE) {
+        let mut snapshot = IndexSnapshot::default();
+        for batch in files.chunks(VISION_BATCH_SIZE) {
             let embeddings =
-                embed_image_batch_with_skip_policy(root, files, models, &pool, on_event, timing)?;
-            for (file, embedding) in files.iter().zip(embeddings) {
+                embed_image_batch_with_skip_policy(root, batch, models, &pool, on_event, timing)?;
+            for (file, embedding) in batch.iter().zip(embeddings) {
                 if let Some(embedding) = embedding {
-                    records.push(ImageRecord {
-                        path: root.display_image_path(&file.relative_path),
-                        embedding,
-                    });
+                    snapshot.push(file.clone(), &embedding);
                 }
                 on_event(IngestEvent::ImageProcessed);
             }
         }
-        Ok(records)
+        Ok(snapshot)
     })();
     on_event(IngestEvent::Finished);
     result

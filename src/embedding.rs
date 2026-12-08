@@ -52,29 +52,14 @@ impl NormalizedEmbedding {
     }
 
     pub(crate) fn from_le_bytes(bytes: &[u8]) -> Result<Self, EmbeddingError> {
-        if bytes.len() != EMBEDDING_BYTES {
-            return Err(EmbeddingError::ByteLength {
-                expected: EMBEDDING_BYTES,
-                actual: bytes.len(),
-            });
-        }
+        Ok(Self::from_validated_array(decode_normalized_embedding(
+            bytes,
+        )?))
+    }
 
-        let (encoded_values, _) = bytes.as_chunks::<4>();
-        let values = encoded_values
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect::<Vec<_>>();
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err(EmbeddingError::NonFinite);
-        }
-
-        let norm = l2_norm(&values);
-        if !norm.is_finite() || (norm - 1.0).abs() > NORMALIZED_NORM_TOLERANCE {
-            return Err(EmbeddingError::Norm { norm });
-        }
-
-        fixed_embedding(values)
+    /// Takes values already checked for finiteness and L2 normalization.
+    pub(crate) fn from_validated_array(values: [f32; EMBEDDING_DIM]) -> Self {
+        Self(Box::new(values))
     }
 
     pub(crate) fn to_le_bytes(&self) -> Vec<u8> {
@@ -85,18 +70,53 @@ impl NormalizedEmbedding {
         bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn dot(&self, other: &Self) -> f32 {
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .map(|(left, right)| left * right)
-            .sum()
+        dot_product(self.as_array(), other.as_array())
+    }
+
+    pub(crate) fn as_array(&self) -> &[f32; EMBEDDING_DIM] {
+        &self.0
     }
 
     #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[f32] {
-        self.0.as_slice()
+        self.as_array()
     }
+}
+
+pub(crate) fn decode_normalized_embedding(
+    bytes: &[u8],
+) -> Result<[f32; EMBEDDING_DIM], EmbeddingError> {
+    if bytes.len() != EMBEDDING_BYTES {
+        return Err(EmbeddingError::ByteLength {
+            expected: EMBEDDING_BYTES,
+            actual: bytes.len(),
+        });
+    }
+
+    let (encoded_values, _) = bytes.as_chunks::<4>();
+    let mut values = [0.0; EMBEDDING_DIM];
+    for (value, &encoded) in values.iter_mut().zip(encoded_values) {
+        *value = f32::from_le_bytes(encoded);
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(EmbeddingError::NonFinite);
+    }
+
+    let norm = l2_norm(&values);
+    if !norm.is_finite() || (norm - 1.0).abs() > NORMALIZED_NORM_TOLERANCE {
+        return Err(EmbeddingError::Norm { norm });
+    }
+
+    Ok(values)
+}
+
+pub(crate) fn dot_product(left: &[f32; EMBEDDING_DIM], right: &[f32; EMBEDDING_DIM]) -> f32 {
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| left * right)
+        .sum()
 }
 
 pub(crate) fn prepare_image(

@@ -49,6 +49,12 @@ pub(crate) struct ImageFile {
     pub(super) size: i64,
 }
 
+impl ImageFile {
+    pub(super) fn path_bytes(&self) -> &[u8] {
+        self.relative_path.as_os_str().as_bytes()
+    }
+}
+
 /// Recursively discovers supported images and snapshots metadata used for cache invalidation.
 ///
 /// Symbolic links are not followed. Results are sorted by exact native Unix path bytes to match
@@ -120,12 +126,7 @@ pub(crate) fn discover_images(root: &SearchRoot) -> Result<Vec<ImageFile>, Visio
         });
     }
 
-    files.sort_by(|left, right| {
-        left.relative_path
-            .as_os_str()
-            .as_bytes()
-            .cmp(right.relative_path.as_os_str().as_bytes())
-    });
+    files.sort_by(|left, right| left.path_bytes().cmp(right.path_bytes()));
     Ok(files)
 }
 

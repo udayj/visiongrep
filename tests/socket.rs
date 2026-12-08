@@ -104,8 +104,9 @@ impl Fixture {
                 .flat_map(|value| value.to_le_bytes())
                 .collect::<Vec<_>>()
         };
-        let connection = Connection::open(corpus.join(".visiongrep.db")).unwrap();
-        connection
+        let mut connection = Connection::open(corpus.join(".visiongrep.db")).unwrap();
+        let transaction = connection.transaction().unwrap();
+        transaction
             .execute(
                 "INSERT INTO images (path, mtime_ns, size, embedding) VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -116,12 +117,19 @@ impl Fixture {
                 ],
             )
             .unwrap();
-        connection
+        transaction
+            .execute(
+                "UPDATE metadata SET value = randomblob(16) WHERE key = 'images_version'",
+                [],
+            )
+            .unwrap();
+        transaction
             .execute(
                 "INSERT INTO queries (query, embedding) VALUES (?1, ?2)",
                 params![QUERY, bytes(&query_embedding)],
             )
             .unwrap();
+        transaction.commit().unwrap();
         true
     }
 
@@ -306,7 +314,6 @@ fn timed_search_is_served_by_the_server_and_reports_its_phases() {
             "recursive_discovery_metadata",
             "index_lock_wait",
             "index_open_schema_initialization",
-            "stale_entry_reconciliation",
             "changed_missing_image_detection",
             "query_cache_lookup",
             "cached_vector_loading_deserialization",
@@ -323,6 +330,12 @@ fn timed_search_is_served_by_the_server_and_reports_its_phases() {
         .map(|phase| phase["elapsed_ms"].as_f64().unwrap())
         .sum();
     assert!(phase_total <= timing["total_wall_ms"].as_f64().unwrap());
+
+    let warm = fixture.search(&flags);
+    assert_status(&warm, 0);
+    assert_eq!(warm.stdout, served.stdout);
+    let warm_timing = serde_json::from_slice(&warm.stderr).unwrap();
+    assert!(!phase_names(&warm_timing).contains(&"cached_vector_loading_deserialization"));
 }
 
 #[test]

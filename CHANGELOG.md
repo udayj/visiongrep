@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reuse in-memory image index snapshots across searches in the shared server.
 - Run the text model only on a query's tokens instead of padding every query to 77. On an Apple
   M4 Pro, a novel text query on a warm shared server drops from 11.5 to 5.9 ms (`text_inference`
   8.0 → 3.8 ms). The text model stays FP32 and its embeddings match the previous model, but its
