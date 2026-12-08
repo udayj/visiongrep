@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -6,8 +6,8 @@ use std::num::ParseFloatError;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use crate::embedding::NormalizedEmbedding;
-use crate::index::ImageRecord;
+use crate::embedding::{NormalizedEmbedding, dot_product};
+use crate::index::{IndexSnapshot, SearchRoot};
 use crate::timing::{Phase, TimingRecorder};
 
 pub(crate) const DEFAULT_SIMILARITY_THRESHOLD: SimilarityThreshold = SimilarityThreshold(0.25);
@@ -75,30 +75,25 @@ pub(crate) struct Ranker<'a> {
 }
 
 #[derive(Debug)]
-struct HeapEntry(SearchResult);
+struct Score(f32);
 
-impl PartialEq for HeapEntry {
+impl PartialEq for Score {
     fn eq(&self, other: &Self) -> bool {
-        self.0.score.to_bits() == other.0.score.to_bits() && self.0.path == other.0.path
+        self.0.to_bits() == other.0.to_bits()
     }
 }
 
-impl Eq for HeapEntry {}
+impl Eq for Score {}
 
-impl PartialOrd for HeapEntry {
+impl PartialOrd for Score {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for HeapEntry {
-    /// Reverses score order so the worst retained result is the max-heap root.
+impl Ord for Score {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .0
-            .score
-            .total_cmp(&self.0.score)
-            .then_with(|| self.0.path.cmp(&other.0.path))
+        self.0.total_cmp(&other.0)
     }
 }
 
@@ -121,61 +116,56 @@ impl<'a> Ranker<'a> {
     /// output.
     pub(crate) fn rank(
         &self,
-        images: Vec<ImageRecord>,
+        root: &SearchRoot,
+        images: &IndexSnapshot,
+        excluded_row: Option<usize>,
         timing: &mut TimingRecorder,
     ) -> Vec<SearchResult> {
         let top = self.top.get();
         let threshold = self.threshold.get();
         let mut heap = BinaryHeap::with_capacity(top.min(images.len()));
-        for image in images {
+        for row in 0..images.len() {
+            if Some(row) == excluded_row {
+                continue;
+            }
             let scoring_started = timing.start();
-            let score = cosine_similarity(self.query_embedding, &image.embedding);
+            let score = dot_product(self.query_embedding.as_array(), images.embedding(row));
             timing.record(Phase::SimilarityScoring, scoring_started);
             if score < threshold {
                 continue;
             }
 
             let selection_started = timing.start();
-            let candidate = SearchResult {
-                score,
-                path: image.path,
-            };
+            // Reverse the score so the max-heap root is the worst retained result.
+            let candidate = (Reverse(Score(score)), images.relative_path(row));
             if heap.len() < top {
-                heap.push(HeapEntry(candidate));
-            } else {
-                let should_replace = heap
-                    .peek()
-                    .is_some_and(|worst| final_rank_order(&candidate, &worst.0).is_lt());
-                if should_replace {
-                    heap.pop();
-                    heap.push(HeapEntry(candidate));
-                }
+                heap.push(candidate);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
             }
             timing.record(Phase::TopKSelection, selection_started);
         }
 
         let selection_started = timing.start();
-        let mut results = heap.into_iter().map(|entry| entry.0).collect::<Vec<_>>();
-        results.sort_by(final_rank_order);
+        let mut selected = heap.into_vec();
+        selected.sort_unstable();
+        let results = selected
+            .into_iter()
+            .map(|(Reverse(Score(score)), relative_path)| SearchResult {
+                score,
+                path: root.display_image_path(relative_path),
+            })
+            .collect();
         timing.record(Phase::TopKSelection, selection_started);
         results
     }
 }
 
-/// Computes cosine similarity as a dot product under the embedding layer's unit-norm invariant.
-fn cosine_similarity(left: &NormalizedEmbedding, right: &NormalizedEmbedding) -> f32 {
-    left.dot(right)
-}
-
-fn final_rank_order(left: &SearchResult, right: &SearchResult) -> Ordering {
-    right
-        .score
-        .total_cmp(&left.score)
-        .then_with(|| left.path.cmp(&right.path))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -210,7 +200,7 @@ mod tests {
         let left = embedding(0.6, 0.8);
         let right = embedding(0.8, 0.6);
 
-        assert_eq!(cosine_similarity(&left, &right), 0.96000004);
+        assert_eq!(dot_product(left.as_array(), right.as_array()), 0.96000004);
     }
 
     #[test]
@@ -218,27 +208,30 @@ mod tests {
         let query = embedding(1.0, 0.0);
         let ranker = Ranker::new(&query, top(2), threshold(0.5));
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
         let results = ranker.rank(
-            vec![
-                ImageRecord {
-                    path: PathBuf::from("b.jpg"),
-                    embedding: embedding(0.7, (1.0_f32 - 0.7_f32.powi(2)).sqrt()),
-                },
-                ImageRecord {
-                    path: PathBuf::from("a.jpg"),
-                    embedding: embedding(0.9, (1.0_f32 - 0.9_f32.powi(2)).sqrt()),
-                },
-                ImageRecord {
-                    path: PathBuf::from("c.jpg"),
-                    embedding: embedding(0.4, (1.0_f32 - 0.4_f32.powi(2)).sqrt()),
-                },
-            ],
+            &root,
+            &IndexSnapshot::from_test_images(vec![
+                (
+                    PathBuf::from("b.jpg"),
+                    embedding(0.7, (1.0_f32 - 0.7_f32.powi(2)).sqrt()),
+                ),
+                (
+                    PathBuf::from("a.jpg"),
+                    embedding(0.9, (1.0_f32 - 0.9_f32.powi(2)).sqrt()),
+                ),
+                (
+                    PathBuf::from("c.jpg"),
+                    embedding(0.4, (1.0_f32 - 0.4_f32.powi(2)).sqrt()),
+                ),
+            ]),
+            None,
             &mut timing,
         );
 
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].path, PathBuf::from("a.jpg"));
-        assert_eq!(results[1].path, PathBuf::from("b.jpg"));
+        assert_eq!(results[0].path, Path::new(".").join("a.jpg"));
+        assert_eq!(results[1].path, Path::new(".").join("b.jpg"));
     }
 
     #[test]
@@ -246,27 +239,21 @@ mod tests {
         let query = embedding(1.0, 0.0);
         let tied = embedding(1.0, 0.0);
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
 
         let results = Ranker::new(&query, top(2), threshold(-1.0)).rank(
-            vec![
-                ImageRecord {
-                    path: PathBuf::from("c.jpg"),
-                    embedding: tied.clone(),
-                },
-                ImageRecord {
-                    path: PathBuf::from("a.jpg"),
-                    embedding: tied.clone(),
-                },
-                ImageRecord {
-                    path: PathBuf::from("b.jpg"),
-                    embedding: tied,
-                },
-            ],
+            &root,
+            &IndexSnapshot::from_test_images(vec![
+                (PathBuf::from("a/x.jpg"), tied.clone()),
+                (PathBuf::from("a.jpg"), tied.clone()),
+                (PathBuf::from("b.jpg"), tied),
+            ]),
+            None,
             &mut timing,
         );
 
-        assert_eq!(results[0].path, PathBuf::from("a.jpg"));
-        assert_eq!(results[1].path, PathBuf::from("b.jpg"));
+        assert_eq!(results[0].path, Path::new(".").join("a/x.jpg"));
+        assert_eq!(results[1].path, Path::new(".").join("a.jpg"));
     }
 
     #[test]
@@ -274,114 +261,91 @@ mod tests {
         let query = embedding(1.0, 0.0);
         let ranker = Ranker::new(&query, NonZeroUsize::MAX, threshold(0.5));
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
         let results = ranker.rank(
-            vec![
-                ImageRecord {
-                    path: PathBuf::from("weaker.jpg"),
-                    embedding: embedding(0.6, 0.8),
-                },
-                ImageRecord {
-                    path: PathBuf::from("best.jpg"),
-                    embedding: embedding(1.0, 0.0),
-                },
-                ImageRecord {
-                    path: PathBuf::from("excluded.jpg"),
-                    embedding: embedding(0.0, 1.0),
-                },
-            ],
+            &root,
+            &IndexSnapshot::from_test_images(vec![
+                (PathBuf::from("weaker.jpg"), embedding(0.6, 0.8)),
+                (PathBuf::from("best.jpg"), embedding(1.0, 0.0)),
+                (PathBuf::from("excluded.jpg"), embedding(0.0, 1.0)),
+            ]),
+            None,
             &mut timing,
         );
 
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].path, PathBuf::from("best.jpg"));
-        assert_eq!(results[1].path, PathBuf::from("weaker.jpg"));
-        assert!(ranker.rank(Vec::new(), &mut timing).is_empty());
+        assert_eq!(results[0].path, Path::new(".").join("best.jpg"));
+        assert_eq!(results[1].path, Path::new(".").join("weaker.jpg"));
+        assert!(
+            ranker
+                .rank(&root, &IndexSnapshot::default(), None, &mut timing)
+                .is_empty()
+        );
     }
 
     #[test]
     fn threshold_is_inclusive_at_the_boundary() {
         let query = embedding(1.0, 0.0);
-        let image = ImageRecord {
-            path: PathBuf::from("boundary.jpg"),
-            embedding: embedding(0.5, 3.0_f32.sqrt() / 2.0),
-        };
+        let images = IndexSnapshot::from_test_images(vec![(
+            PathBuf::from("boundary.jpg"),
+            embedding(0.5, 3.0_f32.sqrt() / 2.0),
+        )]);
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
 
         let accepted =
-            Ranker::new(&query, top(1), threshold(0.5)).rank(vec![image.clone()], &mut timing);
-        let rejected =
-            Ranker::new(&query, top(1), threshold(0.500_001)).rank(vec![image], &mut timing);
+            Ranker::new(&query, top(1), threshold(0.5)).rank(&root, &images, None, &mut timing);
+        let rejected = Ranker::new(&query, top(1), threshold(0.500_001)).rank(
+            &root,
+            &images,
+            None,
+            &mut timing,
+        );
 
         assert_eq!(accepted.len(), 1);
         assert!(rejected.is_empty());
     }
 
     fn rank_full_sort(
+        root: &SearchRoot,
         query: &NormalizedEmbedding,
-        images: &[ImageRecord],
+        images: &IndexSnapshot,
         top: usize,
         threshold: f32,
     ) -> Vec<SearchResult> {
-        let mut results = images
-            .iter()
-            .filter_map(|image| {
-                let score = cosine_similarity(query, &image.embedding);
+        let mut results = (0..images.len())
+            .filter_map(|row| {
+                let score = dot_product(query.as_array(), images.embedding(row));
                 (score >= threshold).then(|| SearchResult {
                     score,
-                    path: image.path.clone(),
+                    path: root.display_image_path(images.relative_path(row)),
                 })
             })
             .collect::<Vec<_>>();
-        results.sort_by(final_rank_order);
+        results.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.path.cmp(&right.path))
+        });
         results.truncate(top);
         results
     }
 
-    fn rank_bounded_heap(
-        query: &NormalizedEmbedding,
-        images: &[ImageRecord],
-        top: usize,
-        threshold: f32,
-    ) -> Vec<SearchResult> {
-        let mut heap = BinaryHeap::with_capacity(top);
-        for image in images {
-            let score = cosine_similarity(query, &image.embedding);
-            if score < threshold {
-                continue;
-            }
-            let candidate = SearchResult {
-                score,
-                path: image.path.clone(),
-            };
-            if heap.len() < top {
-                heap.push(HeapEntry(candidate));
-                continue;
-            }
-            let should_replace = heap
-                .peek()
-                .is_some_and(|worst| final_rank_order(&candidate, &worst.0).is_lt());
-            if should_replace {
-                heap.pop();
-                heap.push(HeapEntry(candidate));
-            }
-        }
-        let mut results = heap.into_iter().map(|entry| entry.0).collect::<Vec<_>>();
-        results.sort_by(final_rank_order);
-        results
-    }
-
-    fn synthetic_images(count: usize) -> Vec<ImageRecord> {
-        (0..count)
-            .map(|index| {
-                let bucket = i32::try_from(index % 2_001).unwrap() - 1_000;
-                let first = f32::from(i16::try_from(bucket).unwrap()) / 1_000.0;
-                let second = (1.0 - first * first).max(0.0).sqrt();
-                ImageRecord {
-                    path: PathBuf::from(format!("image-{index:06}.jpg")),
-                    embedding: embedding(first, second),
-                }
-            })
-            .collect()
+    fn synthetic_images(count: usize) -> IndexSnapshot {
+        IndexSnapshot::from_test_images(
+            (0..count)
+                .map(|index| {
+                    let bucket = i32::try_from(index % 2_001).unwrap() - 1_000;
+                    let first = f32::from(i16::try_from(bucket).unwrap()) / 1_000.0;
+                    let second = (1.0 - first * first).max(0.0).sqrt();
+                    (
+                        PathBuf::from(format!("image-{index:06}.jpg")),
+                        embedding(first, second),
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn percentile(durations: &mut [Duration], percentile: usize) -> Duration {
@@ -406,12 +370,19 @@ mod tests {
             .unwrap_or(5)
             .max(1);
         let query = embedding(1.0, 0.0);
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
+        let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
         for corpus_size in [10_000, 100_000] {
             let images = synthetic_images(corpus_size);
             for threshold in [DEFAULT_SIMILARITY_THRESHOLD.get(), -1.0] {
                 for top in [5, 10, 100] {
-                    let expected = rank_full_sort(&query, &images, top, threshold);
-                    let actual = rank_bounded_heap(&query, &images, top, threshold);
+                    let expected = rank_full_sort(&root, &query, &images, top, threshold);
+                    let ranker = Ranker::new(
+                        &query,
+                        NonZeroUsize::new(top).unwrap(),
+                        SimilarityThreshold::try_from(threshold).unwrap(),
+                    );
+                    let actual = ranker.rank(&root, &images, None, &mut timing);
                     assert_eq!(actual.len(), expected.len());
                     for (actual, expected) in actual.iter().zip(&expected) {
                         assert_eq!(actual.path, expected.path);
@@ -422,11 +393,13 @@ mod tests {
                     let mut bounded_heap = Vec::with_capacity(samples);
                     for _ in 0..samples {
                         let started = Instant::now();
-                        std::hint::black_box(rank_full_sort(&query, &images, top, threshold));
+                        std::hint::black_box(rank_full_sort(
+                            &root, &query, &images, top, threshold,
+                        ));
                         full_sort.push(started.elapsed());
 
                         let started = Instant::now();
-                        std::hint::black_box(rank_bounded_heap(&query, &images, top, threshold));
+                        std::hint::black_box(ranker.rank(&root, &images, None, &mut timing));
                         bounded_heap.push(started.elapsed());
                     }
                     let full_sort_median = percentile(&mut full_sort.clone(), 50);

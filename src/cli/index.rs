@@ -25,7 +25,7 @@ pub(crate) fn index(
         Some(images) => images,
         None => {
             let models = Models::new(ArtifactVerification::Fast);
-            prepare_index(path, index_path, &models, &mut |event| {
+            prepare_index(path, index_path, &models, None, &mut |event| {
                 terminal.handle_event(event)
             })?
         }

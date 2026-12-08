@@ -1,16 +1,19 @@
 mod query;
+mod snapshot_cache;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use query::PreparedQuery;
 pub(crate) use query::{Query, ResolvedQuery};
+pub(crate) use snapshot_cache::SnapshotCache;
 
 use crate::embedding::NormalizedEmbedding;
 use crate::error::VisionGrepError;
 use crate::index::{
-    ImageFile, ImageIndex, IndexLocation, IngestEvent, SearchRoot, discover_images, embed_images,
-    ingest_into_index,
+    ImageFile, ImageIndex, IndexLocation, IndexSnapshot, IngestEvent, ReconciliationPlan,
+    SearchRoot, discover_images, embed_images, ingest_into_index,
 };
 use crate::model::{ArtifactEvent, ArtifactVerification, Models, embedding_contract};
 use crate::ranking::{Ranker, SearchResult, SimilarityThreshold};
@@ -94,13 +97,6 @@ pub(crate) enum SearchEvent {
     Artifact(ArtifactEvent),
 }
 
-#[derive(Clone, Copy)]
-struct SearchOptions {
-    top: NonZeroUsize,
-    threshold: SimilarityThreshold,
-    cache_mode: CacheMode,
-}
-
 pub(crate) struct SearchOutcome {
     pub(crate) results: Vec<SearchResult>,
     pub(crate) pending_query_write: Option<PendingQueryWrite>,
@@ -128,6 +124,7 @@ struct RankedQuery<'a> {
 pub(crate) fn search_with_models(
     request: &SearchRequest,
     models: &Models,
+    snapshots: Option<&SnapshotCache>,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
 ) -> Result<SearchOutcome, VisionGrepError> {
@@ -136,20 +133,14 @@ pub(crate) fn search_with_models(
     let query = request.query.resolve()?;
     timing.record(Phase::PathValidationCanonicalization, path_started);
 
-    let options = SearchOptions {
-        top: request.top,
-        threshold: request.threshold,
-        cache_mode: request.cache_mode,
-    };
     if request.cache_mode == CacheMode::Disabled {
         return Ok(SearchOutcome {
-            results: search_without_cache(&root, query, options, models, on_event, timing)?,
+            results: search_without_cache(&root, query, request, models, on_event, timing)?,
             pending_query_write: None,
         });
     }
 
-    let location = IndexLocation::resolve(root.filesystem_path(), request.index_path.as_deref())?;
-    search_cached(&root, &location, query, options, models, on_event, timing)
+    search_cached(&root, query, request, models, snapshots, on_event, timing)
 }
 
 fn discover(
@@ -170,7 +161,7 @@ fn discover(
 fn search_without_cache(
     root: &SearchRoot,
     query: ResolvedQuery<'_>,
-    options: SearchOptions,
+    request: &SearchRequest,
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
@@ -178,8 +169,8 @@ fn search_without_cache(
     timing.set_index_cache_state(CacheState::NotApplicable);
     timing.set_query_cache_state(CacheState::NotApplicable);
     let files = discover(root, timing)?;
-    let image_records = if files.is_empty() {
-        Vec::new()
+    let snapshot = if files.is_empty() {
+        IndexSnapshot::default()
     } else {
         embed_images(
             root,
@@ -191,28 +182,25 @@ fn search_without_cache(
     };
     let prepared = query.prepare(
         root,
-        image_records,
+        &snapshot,
         None,
         models,
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    Ok(rank_query(prepared, options, timing).results)
+    Ok(rank_query(root, &snapshot, prepared, request, timing).results)
 }
 
 fn refresh_index(
     root: &SearchRoot,
-    files: &[ImageFile],
+    plan: &ReconciliationPlan,
     index: &mut ImageIndex,
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
 ) -> Result<(), VisionGrepError> {
-    let detection_started = timing.start();
-    let plan = index.plan_reconciliation(files)?;
-    timing.record(Phase::ChangedMissingImageDetection, detection_started);
     let reconciliation_started = timing.start();
-    index.apply_reconciliation(&plan)?;
+    index.apply_reconciliation(plan)?;
     timing.record(Phase::StaleEntryReconciliation, reconciliation_started);
     let missing = plan.missing();
     if !missing.is_empty() {
@@ -238,6 +226,7 @@ pub(crate) fn prepare_index(
     path: &Path,
     index_path: Option<&Path>,
     models: &Models,
+    snapshots: Option<&SnapshotCache>,
     on_event: &mut impl FnMut(SearchEvent),
 ) -> Result<usize, VisionGrepError> {
     let mut timing = TimingRecorder::new(false, crate::model::timing_metadata());
@@ -252,8 +241,15 @@ pub(crate) fn prepare_index(
         },
         &mut timing,
     )?;
-    let files = discover_images(&root)?;
-    refresh_index(&root, &files, &mut index, models, on_event, &mut timing)?;
+    current_snapshot(
+        &root,
+        &location,
+        &mut index,
+        models,
+        snapshots,
+        on_event,
+        &mut timing,
+    )?;
     models.with_text(
         &mut |event| on_event(SearchEvent::Artifact(event)),
         &mut timing,
@@ -264,22 +260,23 @@ pub(crate) fn prepare_index(
 
 fn search_cached(
     root: &SearchRoot,
-    location: &IndexLocation,
     query: ResolvedQuery<'_>,
-    options: SearchOptions,
+    request: &SearchRequest,
     models: &Models,
+    snapshots: Option<&SnapshotCache>,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
 ) -> Result<SearchOutcome, VisionGrepError> {
-    timing.set_index_cache_state(if options.cache_mode == CacheMode::Reindex {
+    let location = IndexLocation::resolve(root.filesystem_path(), request.index_path())?;
+    timing.set_index_cache_state(if request.is_reindex() {
         CacheState::Reindexed
-    } else if ImageIndex::exists(location) {
+    } else if ImageIndex::exists(&location) {
         CacheState::Hit
     } else {
         CacheState::Absent
     });
     let mut index = ImageIndex::open(
-        location,
+        &location,
         root.filesystem_path(),
         embedding_contract(),
         || {
@@ -287,40 +284,22 @@ fn search_cached(
         },
         timing,
     )?;
-    let files = discover(root, timing)?;
-    if options.cache_mode == CacheMode::Reindex {
-        let started = timing.start();
-        let mut staged = index.stage(root.filesystem_path(), embedding_contract())?;
-        timing.record(Phase::IndexOpenSchemaInitialization, started);
-        if !files.is_empty() {
-            ingest_into_index(
-                root,
-                staged.index_mut(),
-                &files,
-                models,
-                &mut |event| on_event(SearchEvent::Index(event)),
-                timing,
-            )?;
-        }
-        let ranked = search_index(
-            root,
-            query,
-            options,
-            staged.index_mut(),
-            models,
-            on_event,
-            timing,
-        )?;
-        let installation_started = timing.start();
-        staged.install()?;
-        timing.record(Phase::IndexInstallation, installation_started);
-        return Ok(SearchOutcome {
-            results: ranked.results,
-            pending_query_write: None,
-        });
+    if request.is_reindex() {
+        return search_reindexed(root, query, request, index, models, on_event, timing);
     }
-    refresh_index(root, &files, &mut index, models, on_event, timing)?;
-    let ranked = search_index(root, query, options, &mut index, models, on_event, timing)?;
+
+    let snapshot = current_snapshot(
+        root, &location, &mut index, models, snapshots, on_event, timing,
+    )?;
+    let prepared = query.prepare(
+        root,
+        &snapshot,
+        Some(&index),
+        models,
+        &mut |event| on_event(SearchEvent::Artifact(event)),
+        timing,
+    )?;
+    let ranked = rank_query(root, &snapshot, prepared, request, timing);
     if let Some((text, embedding)) = ranked.embedding_to_persist {
         return Ok(SearchOutcome {
             results: ranked.results,
@@ -341,40 +320,116 @@ fn search_cached(
     })
 }
 
-fn search_index<'a>(
+fn current_snapshot(
     root: &SearchRoot,
-    query: ResolvedQuery<'a>,
-    options: SearchOptions,
+    location: &IndexLocation,
     index: &mut ImageIndex,
+    models: &Models,
+    snapshots: Option<&SnapshotCache>,
+    on_event: &mut impl FnMut(SearchEvent),
+    timing: &mut TimingRecorder,
+) -> Result<Arc<IndexSnapshot>, VisionGrepError> {
+    // The index lock covers the version checks, snapshot reads, and reconciliation writes.
+    let version = index.images_version()?;
+    let files = discover(root, timing)?;
+    let snapshot = match snapshots.and_then(|cache| cache.get(location.path(), version)) {
+        Some(hit) => hit,
+        None => {
+            let loaded = Arc::new(load_snapshot(index, root, timing)?);
+            if let Some(cache) = snapshots {
+                cache.insert(location.path(), version, &loaded);
+            }
+            loaded
+        }
+    };
+    let detection_started = timing.start();
+    let plan = snapshot.plan_reconciliation(&files);
+    timing.record(Phase::ChangedMissingImageDetection, detection_started);
+    if plan.is_empty() {
+        return Ok(snapshot);
+    }
+
+    refresh_index(root, &plan, index, models, on_event, timing)?;
+    let refreshed_version = index.images_version()?;
+    if refreshed_version == version {
+        return Ok(snapshot);
+    }
+
+    drop(snapshot);
+    let snapshot = Arc::new(load_snapshot(index, root, timing)?);
+    if let Some(cache) = snapshots {
+        cache.insert(location.path(), refreshed_version, &snapshot);
+    }
+    Ok(snapshot)
+}
+
+fn search_reindexed(
+    root: &SearchRoot,
+    query: ResolvedQuery<'_>,
+    request: &SearchRequest,
+    index: ImageIndex,
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
-) -> Result<RankedQuery<'a>, VisionGrepError> {
-    let loading_started = timing.start();
-    let image_records = index.all_embeddings(root.display_path())?;
-    timing.record(Phase::CachedVectorLoadingDeserialization, loading_started);
+) -> Result<SearchOutcome, VisionGrepError> {
+    let files = discover(root, timing)?;
+    let started = timing.start();
+    let mut staged = index.stage(root.filesystem_path(), embedding_contract())?;
+    timing.record(Phase::IndexOpenSchemaInitialization, started);
+    let index = staged.index_mut();
+    if !files.is_empty() {
+        ingest_into_index(
+            root,
+            index,
+            &files,
+            models,
+            &mut |event| on_event(SearchEvent::Index(event)),
+            timing,
+        )?;
+    }
+    let snapshot = load_snapshot(index, root, timing)?;
     let mut prepared = query.prepare(
         root,
-        image_records,
+        &snapshot,
         Some(index),
         models,
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    if options.cache_mode == CacheMode::Reindex
-        && let Some(prepared) = &mut prepared
+    if let Some(prepared) = &mut prepared
         && let Some(text) = prepared.text_to_persist.take()
     {
         let write_started = timing.start();
         index.upsert_query_embedding(text, &prepared.embedding)?;
         timing.record(Phase::QueryCacheWrite, write_started);
     }
-    Ok(rank_query(prepared, options, timing))
+    let ranked = rank_query(root, &snapshot, prepared, request, timing);
+    drop(snapshot);
+    let installation_started = timing.start();
+    staged.install()?;
+    timing.record(Phase::IndexInstallation, installation_started);
+    Ok(SearchOutcome {
+        results: ranked.results,
+        pending_query_write: None,
+    })
+}
+
+fn load_snapshot(
+    index: &ImageIndex,
+    root: &SearchRoot,
+    timing: &mut TimingRecorder,
+) -> Result<IndexSnapshot, VisionGrepError> {
+    let started = timing.start();
+    let snapshot = index.load_snapshot(root.display_path())?;
+    timing.record(Phase::CachedVectorLoadingDeserialization, started);
+    Ok(snapshot)
 }
 
 fn rank_query<'a>(
+    root: &SearchRoot,
+    snapshot: &IndexSnapshot,
     prepared: Option<PreparedQuery<'a>>,
-    options: SearchOptions,
+    request: &SearchRequest,
     timing: &mut TimingRecorder,
 ) -> RankedQuery<'a> {
     let Some(prepared) = prepared else {
@@ -383,8 +438,12 @@ fn rank_query<'a>(
             embedding_to_persist: None,
         };
     };
-    let results = Ranker::new(&prepared.embedding, options.top, options.threshold)
-        .rank(prepared.images, timing);
+    let results = Ranker::new(&prepared.embedding, request.top, request.threshold).rank(
+        root,
+        snapshot,
+        prepared.excluded_row,
+        timing,
+    );
     RankedQuery {
         results,
         embedding_to_persist: prepared
@@ -432,7 +491,7 @@ mod tests {
         timing: &mut TimingRecorder,
     ) -> Result<Vec<SearchResult>, VisionGrepError> {
         let models = Models::new(request.artifact_verification());
-        let outcome = search_with_models(request, &models, on_event, timing)?;
+        let outcome = search_with_models(request, &models, None, on_event, timing)?;
         if let Some(write) = outcome.pending_query_write {
             write.persist()?;
         }
@@ -462,7 +521,8 @@ mod tests {
             &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
         .unwrap();
-        let connection = Connection::open(location.path()).unwrap();
+        let mut connection = Connection::open(location.path()).unwrap();
+        let transaction = connection.transaction().unwrap();
         for path in paths {
             let metadata = fs::metadata(root.join(path)).unwrap();
             let mtime_ns = i64::try_from(
@@ -474,7 +534,7 @@ mod tests {
                     .as_nanos(),
             )
             .unwrap();
-            connection
+            transaction
                 .execute(
                     "INSERT INTO images (path, mtime_ns, size, embedding) VALUES (?1, ?2, ?3, ?4)",
                     params![
@@ -486,6 +546,13 @@ mod tests {
                 )
                 .unwrap();
         }
+        transaction
+            .execute(
+                "UPDATE metadata SET value = randomblob(16) WHERE key = 'images_version'",
+                [],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
         location
     }
 
@@ -538,7 +605,7 @@ mod tests {
             &mut TimingRecorder::disabled(crate::model::timing_metadata()),
         )
         .unwrap();
-        assert_eq!(index.all_embeddings(directory.path()).unwrap().len(), 2);
+        assert_eq!(index.load_snapshot(directory.path()).unwrap().len(), 2);
         let connection = Connection::open(location.path()).unwrap();
         assert_eq!(
             connection
@@ -547,6 +614,49 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn cached_search_reuses_and_refreshes_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let query = directory.path().join("query.png");
+        let candidate = directory.path().join("candidate.png");
+        write_image(&query);
+        fs::copy(&query, &candidate).unwrap();
+        seed_index(
+            directory.path(),
+            &[Path::new("query.png"), Path::new("candidate.png")],
+        );
+        let request = image_request(directory.path(), &query, CacheMode::Use);
+        let models = Models::new(ArtifactVerification::Fast);
+        let cache = SnapshotCache::new();
+        let run = || {
+            let mut timing = TimingRecorder::new(true, crate::model::timing_metadata());
+            let outcome = search_with_models(
+                &request,
+                &models,
+                Some(&cache),
+                &mut |_| panic!("search should reuse indexed embeddings"),
+                &mut timing,
+            )
+            .unwrap();
+            (
+                outcome.results.len(),
+                timing.phase_invocations(Phase::CachedVectorLoadingDeserialization),
+            )
+        };
+
+        assert_eq!(run(), (1, 1));
+        assert_eq!(run(), (1, 0));
+
+        fs::remove_file(&candidate).unwrap();
+        assert_eq!(run(), (0, 1));
+        assert_eq!(run(), (0, 0));
+
+        fs::copy(&query, &candidate).unwrap();
+        seed_index(directory.path(), &[Path::new("candidate.png")]);
+        assert_eq!(run(), (1, 1));
+        assert_eq!(run(), (1, 0));
     }
 
     #[test]
@@ -625,7 +735,7 @@ mod tests {
                     &mut TimingRecorder::disabled(crate::model::timing_metadata()),
                 )
                 .unwrap();
-                assert!(index.all_embeddings(root.path()).unwrap().is_empty());
+                assert!(index.load_snapshot(root.path()).unwrap().is_empty());
             }
         }
         assert_eq!(fs::read_dir(images.path()).unwrap().count(), 1);

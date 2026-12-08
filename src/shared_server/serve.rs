@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::address::{bind, socket_path};
 use super::protocol::{self, Request, Response, ResultItem, absolute_path, write_line};
 use crate::application::{
-    CacheMode, PendingQueryWrite, Query, SearchEvent, SearchRequest, prepare_index,
+    CacheMode, PendingQueryWrite, Query, SearchEvent, SearchRequest, SnapshotCache, prepare_index,
     search_with_models,
 };
 use crate::error::VisionGrepError;
@@ -133,9 +133,11 @@ fn serve_at(path: &Path, idle_timeout: Duration) -> Result<(), VisionGrepError> 
         return Ok(());
     };
     let models = Models::with_lifetime(ArtifactVerification::Fast, SessionLifetime::Process);
+    let snapshots = SnapshotCache::new();
     let activity = Activity::new();
     let activity = &activity;
     let models = &models;
+    let snapshots = &snapshots;
     thread::scope(|scope| {
         let _ = thread::Builder::new().spawn_scoped(scope, || models.preload_text());
         thread::Builder::new()
@@ -150,7 +152,8 @@ fn serve_at(path: &Path, idle_timeout: Duration) -> Result<(), VisionGrepError> 
                 let active = activity.begin();
                 thread::Builder::new().spawn_scoped(scope, move || {
                     let _active = active;
-                    if let Err(error) = handle_connection(stream, models, activity, path) {
+                    if let Err(error) = handle_connection(stream, models, snapshots, activity, path)
+                    {
                         eprintln!("visiongrep: {error}");
                     }
                 })?;
@@ -167,6 +170,7 @@ fn serve_at(path: &Path, idle_timeout: Duration) -> Result<(), VisionGrepError> 
 fn handle_connection(
     mut stream: UnixStream,
     models: &Models,
+    snapshots: &SnapshotCache,
     activity: &Activity,
     path: &Path,
 ) -> Result<(), VisionGrepError> {
@@ -192,7 +196,7 @@ fn handle_connection(
         );
     };
     let mut write_error = None;
-    let result = execute(request, models, activity, path, &mut |event| {
+    let result = execute(request, models, snapshots, activity, path, &mut |event| {
         if write_error.is_none() {
             write_error = write_line(&mut stream, &Response::Event(event.into())).err();
         }
@@ -214,6 +218,7 @@ fn handle_connection(
 fn execute(
     request: Request,
     models: &Models,
+    snapshots: &SnapshotCache,
     activity: &Activity,
     path: &Path,
     on_event: &mut impl FnMut(SearchEvent),
@@ -252,7 +257,8 @@ fn execute(
             if timing.is_enabled() {
                 timing.set_model_sessions(models.session_states());
             }
-            let outcome = search_with_models(&request, models, on_event, &mut timing)?;
+            let outcome =
+                search_with_models(&request, models, Some(snapshots), on_event, &mut timing)?;
             // Converting results is response encoding, which the client reports as transport.
             let timing = timing.into_served();
             let results = outcome
@@ -276,7 +282,7 @@ fn execute(
         }
         Request::Index(target) => {
             let (root, index) = target.into_paths()?;
-            let count = prepare_index(&root, Some(&index), models, on_event)?;
+            let count = prepare_index(&root, Some(&index), models, Some(snapshots), on_event)?;
             Ok((Response::Indexed(count), None))
         }
         Request::Stop => {

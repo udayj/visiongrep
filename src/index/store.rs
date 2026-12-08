@@ -14,12 +14,14 @@ use crate::error::VisionGrepError;
 use crate::timing::{Phase, TimingRecorder};
 
 use super::scan::ImageFile;
+use super::snapshot::{IndexSnapshot, ReconciliationPlan};
 
-const EMBEDDING_CACHE_VERSION: i64 = 3;
+const EMBEDDING_CACHE_VERSION: i64 = 4;
 const INDEX_FILE_NAME: &str = ".visiongrep.db";
 const REINDEX_FILE_PREFIX: &str = ".visiongrep.db.reindex-";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const ROOT_METADATA_KEY: &str = "search_root";
+const IMAGES_VERSION_METADATA_KEY: &str = "images_version";
 const IMAGE_CONTRACT_METADATA_KEY: &str = "image_embedding_contract";
 const QUERY_CONTRACT_METADATA_KEY: &str = "query_embedding_contract";
 
@@ -123,12 +125,6 @@ impl IndexLocation {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ImageRecord {
-    pub(crate) path: PathBuf,
-    pub(crate) embedding: NormalizedEmbedding,
-}
-
 pub(super) enum ImageUpdate {
     Upsert {
         file: ImageFile,
@@ -173,23 +169,6 @@ impl IndexLock {
             .map_err(|source| VisionGrepError::IndexLock { path, source })?;
         Ok(Self { _file: file })
     }
-}
-
-pub(crate) struct ReconciliationPlan {
-    missing: Vec<ImageFile>,
-    stale_paths: Vec<Vec<u8>>,
-}
-
-impl ReconciliationPlan {
-    pub(crate) fn missing(&self) -> &[ImageFile] {
-        &self.missing
-    }
-}
-
-struct CachedImageMetadata {
-    path: Vec<u8>,
-    mtime_ns: i64,
-    size: i64,
 }
 
 /// A complete replacement index that remains invisible until it is verified and installed.
@@ -240,96 +219,38 @@ impl ImageIndex {
         )
     }
 
-    /// Plans incremental reconciliation from one ordered cache read and one merge walk.
-    ///
-    /// Discovery and cached paths are both ordered by exact native Unix bytes. Content hashing and
-    /// rename reuse are deliberately outside the cache contract; nanosecond mtime and size remain
-    /// the change detector.
-    pub(crate) fn plan_reconciliation(
-        &self,
-        files: &[ImageFile],
-    ) -> Result<ReconciliationPlan, VisionGrepError> {
-        let cached = self.cached_image_metadata()?;
-        let mut missing = Vec::new();
-        let mut stale_paths = Vec::new();
-        let mut discovered_index = 0;
-        let mut cached_index = 0;
-
-        while let (Some(file), Some(cached_file)) =
-            (files.get(discovered_index), cached.get(cached_index))
-        {
-            match file
-                .relative_path
-                .as_os_str()
-                .as_bytes()
-                .cmp(&cached_file.path)
-            {
-                std::cmp::Ordering::Less => {
-                    missing.push(file.clone());
-                    discovered_index += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    if (file.mtime_ns, file.size) != (cached_file.mtime_ns, cached_file.size) {
-                        missing.push(file.clone());
-                    }
-                    discovered_index += 1;
-                    cached_index += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    stale_paths.push(cached_file.path.clone());
-                    cached_index += 1;
-                }
-            }
-        }
-        missing.extend_from_slice(&files[discovered_index..]);
-        stale_paths.extend(
-            cached[cached_index..]
-                .iter()
-                .map(|cached_file| cached_file.path.clone()),
-        );
-
-        Ok(ReconciliationPlan {
-            missing,
-            stale_paths,
-        })
-    }
-
     /// Applies the stale portion of a previously computed reconciliation plan atomically.
     pub(crate) fn apply_reconciliation(
         &mut self,
         plan: &ReconciliationPlan,
     ) -> Result<(), VisionGrepError> {
+        if plan.stale_paths.is_empty() {
+            return Ok(());
+        }
         let transaction = self.conn.transaction()?;
+        let mut changed = 0;
         {
             let mut stmt = transaction.prepare("DELETE FROM images WHERE path = ?1")?;
             for path in &plan.stale_paths {
-                stmt.execute([path])?;
+                changed += stmt.execute([path.as_os_str().as_bytes()])?;
             }
+        }
+        if changed > 0 {
+            bump_images_version(&transaction)?;
         }
         transaction.commit()?;
         Ok(())
-    }
-
-    fn cached_image_metadata(&self) -> Result<Vec<CachedImageMetadata>, VisionGrepError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, mtime_ns, size FROM images ORDER BY path")?;
-        stmt.query_map([], |row| {
-            Ok(CachedImageMetadata {
-                path: row.get(0)?,
-                mtime_ns: row.get(1)?,
-                size: row.get(2)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(VisionGrepError::Index)
     }
 
     pub(super) fn apply_updates(
         &mut self,
         updates: Vec<ImageUpdate>,
     ) -> Result<(), VisionGrepError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
         let transaction = self.conn.transaction()?;
+        let mut changed = 0;
         {
             let mut upsert = transaction.prepare(
                 "INSERT INTO images (path, mtime_ns, size, embedding)
@@ -341,20 +262,21 @@ impl ImageIndex {
             )?;
             let mut delete = transaction.prepare("DELETE FROM images WHERE path = ?1")?;
             for update in updates {
-                match update {
-                    ImageUpdate::Upsert { file, embedding } => {
-                        upsert.execute(params![
-                            file.relative_path.as_os_str().as_bytes(),
-                            file.mtime_ns,
-                            file.size,
-                            embedding.to_le_bytes(),
-                        ])?;
-                    }
+                changed += match update {
+                    ImageUpdate::Upsert { file, embedding } => upsert.execute(params![
+                        file.path_bytes(),
+                        file.mtime_ns,
+                        file.size,
+                        embedding.to_le_bytes(),
+                    ])?,
                     ImageUpdate::Delete { relative_path } => {
-                        delete.execute([relative_path.as_os_str().as_bytes()])?;
+                        delete.execute([relative_path.as_os_str().as_bytes()])?
                     }
-                }
+                };
             }
+        }
+        if changed > 0 {
+            bump_images_version(&transaction)?;
         }
         transaction.commit()?;
         Ok(())
@@ -370,35 +292,25 @@ impl ImageIndex {
         })
     }
 
-    /// Loads image embeddings while restoring exact native Unix path bytes and validating blobs.
-    pub(crate) fn all_embeddings(
+    pub(crate) fn load_snapshot(
         &self,
         display_root: &Path,
-    ) -> Result<Vec<ImageRecord>, VisionGrepError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, embedding FROM images ORDER BY path")?;
-        let records = stmt
-            .query_map([], |row| {
-                let path: Vec<u8> = row.get(0)?;
-                let bytes: Vec<u8> = row.get(1)?;
-                Ok((PathBuf::from(OsString::from_vec(path)), bytes))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+    ) -> Result<IndexSnapshot, VisionGrepError> {
+        IndexSnapshot::load(&self.conn, display_root)
+    }
 
-        records
-            .into_iter()
-            .map(|(relative_path, bytes)| {
-                let path = display_root.join(relative_path);
-                let embedding = NormalizedEmbedding::from_le_bytes(&bytes).map_err(|source| {
-                    VisionGrepError::InvalidCachedImageEmbedding {
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-                Ok(ImageRecord { path, embedding })
+    pub(crate) fn images_version(&self) -> Result<[u8; 16], VisionGrepError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                [IMAGES_VERSION_METADATA_KEY],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| VisionGrepError::IndexMetadataMissing {
+                path: self.path.clone(),
+                key: IMAGES_VERSION_METADATA_KEY,
             })
-            .collect()
     }
 
     /// Looks up a query by exact text; case and whitespace differences are distinct cache keys.
@@ -490,27 +402,24 @@ impl ImageIndex {
             transaction.execute_batch(
                 "DROP TABLE IF EXISTS images;
                  DROP TABLE IF EXISTS queries;
-                 DROP TABLE IF EXISTS metadata;",
+                 DROP TABLE IF EXISTS metadata;
+                 CREATE TABLE images (
+                    path       BLOB PRIMARY KEY,
+                    mtime_ns   INTEGER NOT NULL,
+                    size       INTEGER NOT NULL,
+                    embedding  BLOB NOT NULL CHECK(length(embedding) = 2048)
+                 );
+                 CREATE TABLE queries (
+                    query      TEXT PRIMARY KEY,
+                    embedding  BLOB NOT NULL CHECK(length(embedding) = 2048)
+                 );
+                 CREATE TABLE metadata (
+                    key        TEXT PRIMARY KEY,
+                    value      BLOB NOT NULL
+                 );",
             )?;
-        }
-        transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS images (
-                path       BLOB PRIMARY KEY,
-                mtime_ns   INTEGER NOT NULL,
-                size       INTEGER NOT NULL,
-                embedding  BLOB NOT NULL CHECK(length(embedding) = 2048)
-            );
-             CREATE TABLE IF NOT EXISTS queries (
-                query      TEXT PRIMARY KEY,
-                embedding  BLOB NOT NULL CHECK(length(embedding) = 2048)
-            );
-             CREATE TABLE IF NOT EXISTS metadata (
-                key        TEXT PRIMARY KEY,
-                value      BLOB NOT NULL
-            );",
-        )?;
-
-        if version < EMBEDDING_CACHE_VERSION {
+            bump_images_version(&transaction)?;
+            transaction.pragma_update(None, "user_version", EMBEDDING_CACHE_VERSION)?;
             set_metadata(
                 &transaction,
                 ROOT_METADATA_KEY,
@@ -534,6 +443,7 @@ impl ImageIndex {
             )?;
             if stored_image_contract != contract.image.as_bytes() {
                 transaction.execute("DELETE FROM images", [])?;
+                bump_images_version(&transaction)?;
                 set_metadata(
                     &transaction,
                     IMAGE_CONTRACT_METADATA_KEY,
@@ -554,9 +464,6 @@ impl ImageIndex {
                     contract.query.as_bytes(),
                 )?;
             }
-        }
-        if version < EMBEDDING_CACHE_VERSION {
-            transaction.pragma_update(None, "user_version", EMBEDDING_CACHE_VERSION)?;
         }
         transaction.commit()?;
         Ok(())
@@ -585,6 +492,15 @@ impl ImageIndex {
             .map_err(|(_, source)| VisionGrepError::Index(source))?;
         StagedImageIndex::create(path, lock, search_root, contract)
     }
+}
+
+fn bump_images_version(transaction: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+    transaction.execute(
+        "INSERT INTO metadata (key, value) VALUES (?1, randomblob(16))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [IMAGES_VERSION_METADATA_KEY],
+    )?;
+    Ok(())
 }
 
 fn set_metadata(
@@ -672,7 +588,7 @@ impl StagedImageIndex {
         }
 
         // Reading through the typed API also validates every persisted embedding blob.
-        index.all_embeddings(Path::new(""))?;
+        index.load_snapshot(Path::new(""))?;
         index
             .conn
             .close()
@@ -840,6 +756,7 @@ mod tests {
                     .unwrap();
             }
         }
+        bump_images_version(&transaction).unwrap();
         transaction.commit().unwrap();
     }
 
@@ -967,17 +884,65 @@ mod tests {
 
         insert(&mut index, &file);
 
-        let records = index.all_embeddings(Path::new("photos")).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].path, PathBuf::from("photos/image.jpg"));
-        assert_eq!(records[0].embedding, embedding());
-        assert!(
-            index
-                .plan_reconciliation(&[file])
-                .unwrap()
-                .missing()
-                .is_empty()
-        );
+        let snapshot = index.load_snapshot(Path::new("photos")).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot.relative_path(0), Path::new("image.jpg"));
+        assert_eq!(snapshot.files()[0].mtime_ns, file.mtime_ns);
+        assert_eq!(snapshot.files()[0].size, file.size);
+        assert_eq!(snapshot.embedding(0), embedding().as_array());
+        assert!(snapshot.plan_reconciliation(&[file]).is_empty());
+    }
+
+    #[test]
+    fn images_version_changes_only_for_image_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut index = open_disk_index(directory.path());
+        let initial = index.images_version().unwrap();
+        let image = image_file(PathBuf::from("image.jpg"));
+        insert(&mut index, &image);
+        let inserted = index.images_version().unwrap();
+        assert_ne!(inserted, initial);
+
+        let updated = ImageFile {
+            mtime_ns: image.mtime_ns + 1,
+            ..image
+        };
+        insert(&mut index, &updated);
+        let upserted = index.images_version().unwrap();
+        assert_ne!(upserted, inserted);
+        drop(index);
+
+        let mut index = open_disk_index(directory.path());
+        assert_eq!(index.images_version().unwrap(), upserted);
+        index.upsert_query_embedding("query", &embedding()).unwrap();
+        assert_eq!(index.images_version().unwrap(), upserted);
+        let snapshot = index.load_snapshot(Path::new("")).unwrap();
+        let unchanged = snapshot.plan_reconciliation(&[updated]);
+        assert!(unchanged.is_empty());
+        index.apply_reconciliation(&unchanged).unwrap();
+        assert_eq!(index.images_version().unwrap(), upserted);
+        let stale = snapshot.plan_reconciliation(&[]);
+        index.apply_reconciliation(&stale).unwrap();
+        let reconciled = index.images_version().unwrap();
+        assert_ne!(reconciled, upserted);
+        index.apply_reconciliation(&stale).unwrap();
+        assert_eq!(index.images_version().unwrap(), reconciled);
+        index
+            .apply_updates(vec![ImageUpdate::Delete {
+                relative_path: PathBuf::from("missing.jpg"),
+            }])
+            .unwrap();
+        assert_eq!(index.images_version().unwrap(), reconciled);
+
+        let image = image_file(PathBuf::from("invalid.jpg"));
+        insert(&mut index, &image);
+        let before_delete = index.images_version().unwrap();
+        index
+            .apply_updates(vec![ImageUpdate::Delete {
+                relative_path: image.relative_path,
+            }])
+            .unwrap();
+        assert_ne!(index.images_version().unwrap(), before_delete);
     }
 
     #[test]
@@ -987,12 +952,11 @@ mod tests {
         let renamed_file = image_file(PathBuf::from("new-name.jpg"));
 
         insert(&mut index, &old_file);
-        let plan = index
-            .plan_reconciliation(std::slice::from_ref(&renamed_file))
-            .unwrap();
+        let snapshot = index.load_snapshot(Path::new("")).unwrap();
+        let plan = snapshot.plan_reconciliation(std::slice::from_ref(&renamed_file));
         index.apply_reconciliation(&plan).unwrap();
 
-        assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
+        assert!(index.load_snapshot(Path::new("")).unwrap().is_empty());
         assert_eq!(plan.missing().len(), 1);
     }
 
@@ -1009,14 +973,13 @@ mod tests {
             size: changed.size,
         };
 
-        let plan = index
-            .plan_reconciliation(&[unchanged, changed.clone()])
-            .unwrap();
+        let snapshot = index.load_snapshot(Path::new("")).unwrap();
+        let plan = snapshot.plan_reconciliation(&[unchanged, changed.clone()]);
 
         assert_eq!(plan.missing().len(), 1);
         assert_eq!(plan.missing()[0].relative_path, changed.relative_path);
         index.apply_reconciliation(&plan).unwrap();
-        assert_eq!(index.all_embeddings(Path::new("")).unwrap().len(), 2);
+        assert_eq!(index.load_snapshot(Path::new("")).unwrap().len(), 2);
     }
 
     #[test]
@@ -1035,16 +998,17 @@ mod tests {
         }
 
         let files = discover_images(&root).unwrap();
-        let plan = index.plan_reconciliation(&files).unwrap();
+        let snapshot = index.load_snapshot(Path::new("")).unwrap();
+        let plan = snapshot.plan_reconciliation(&files);
 
         assert!(plan.missing().is_empty());
         assert!(plan.stale_paths.is_empty());
         index.apply_reconciliation(&plan).unwrap();
-        let records = index.all_embeddings(Path::new("")).unwrap();
+        let records = index.load_snapshot(Path::new("")).unwrap();
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].path, Path::new("a.jpg"));
-        assert_eq!(records[1].path, Path::new("a/x.jpg"));
-        assert!(records.iter().all(|record| record.embedding == embedding()));
+        assert_eq!(records.relative_path(0), Path::new("a.jpg"));
+        assert_eq!(records.relative_path(1), Path::new("a/x.jpg"));
+        assert!((0..records.len()).all(|row| records.embedding(row) == embedding().as_array()));
     }
 
     #[test]
@@ -1055,9 +1019,8 @@ mod tests {
         let first = image_file(PathBuf::from("first.jpg"));
         let last = image_file(PathBuf::from("z-last.jpg"));
 
-        let plan = index
-            .plan_reconciliation(&[first.clone(), cached, last.clone()])
-            .unwrap();
+        let snapshot = index.load_snapshot(Path::new("")).unwrap();
+        let plan = snapshot.plan_reconciliation(&[first.clone(), cached, last.clone()]);
 
         assert_eq!(plan.missing().len(), 2);
         assert_eq!(plan.missing()[0].relative_path, first.relative_path);
@@ -1079,6 +1042,7 @@ mod tests {
 
             let mut index = ImageIndex::in_memory().unwrap();
             populate_reconciliation_benchmark(&mut index, &files);
+            let snapshot = index.load_snapshot(Path::new("")).unwrap();
             for (scenario, discovered, expected_changed) in [
                 ("unchanged", &files, 0),
                 ("one_percent_changed", &changed, corpus_size / 100),
@@ -1092,7 +1056,7 @@ mod tests {
                     assert_eq!(actual, expected_changed);
 
                     let started = Instant::now();
-                    let plan = index.plan_reconciliation(discovered).unwrap();
+                    let plan = snapshot.plan_reconciliation(discovered);
                     bulk_samples.push(started.elapsed().as_secs_f64() * 1_000.0);
                     assert_eq!(plan.missing().len(), expected_changed);
                     assert!(plan.stale_paths.is_empty());
@@ -1114,7 +1078,7 @@ mod tests {
         let location = local_location(directory.path());
         let file = image_file(PathBuf::from("image.jpg"));
         let query_embedding = embedding();
-        {
+        let original_version = {
             let mut index = ImageIndex::open(
                 &location,
                 directory.path(),
@@ -1127,13 +1091,14 @@ mod tests {
             index
                 .upsert_query_embedding("cached query", &query_embedding)
                 .unwrap();
-        }
+            index.images_version().unwrap()
+        };
 
         let image_changed = EmbeddingContract {
             image: "changed-image-contract",
             query: test_contract().query,
         };
-        {
+        let restored_version = {
             let mut index = ImageIndex::open(
                 &location,
                 directory.path(),
@@ -1142,13 +1107,15 @@ mod tests {
                 &mut disabled_timing(),
             )
             .unwrap();
-            assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
+            assert!(index.load_snapshot(Path::new("")).unwrap().is_empty());
+            assert_ne!(index.images_version().unwrap(), original_version);
             assert_eq!(
                 index.query_embedding("cached query").unwrap(),
                 Some(query_embedding.clone())
             );
             insert(&mut index, &file);
-        }
+            index.images_version().unwrap()
+        };
 
         let query_changed = EmbeddingContract {
             image: image_changed.image,
@@ -1162,7 +1129,8 @@ mod tests {
             &mut disabled_timing(),
         )
         .unwrap();
-        assert_eq!(index.all_embeddings(Path::new("")).unwrap().len(), 1);
+        assert_eq!(index.load_snapshot(Path::new("")).unwrap().len(), 1);
+        assert_eq!(index.images_version().unwrap(), restored_version);
         assert!(index.query_embedding("cached query").unwrap().is_none());
     }
 
@@ -1297,7 +1265,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
+        assert!(index.load_snapshot(Path::new("")).unwrap().is_empty());
         let version = index
             .conn
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -1321,7 +1289,7 @@ mod tests {
                 query TEXT PRIMARY KEY,
                 embedding BLOB NOT NULL CHECK(length(embedding) = 2048)
              );
-             PRAGMA user_version = 2;",
+             PRAGMA user_version = 3;",
         )
         .unwrap();
         conn.execute(
@@ -1340,7 +1308,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
+        assert!(index.load_snapshot(Path::new("")).unwrap().is_empty());
         assert_eq!(
             index
                 .conn
@@ -1355,11 +1323,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let location = local_location(directory.path());
         let conn = Connection::open(location.path()).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-             PRAGMA user_version = 3;",
-        )
-        .unwrap();
+        conn.execute_batch("CREATE TABLE metadata (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
+            .unwrap();
+        conn.pragma_update(None, "user_version", EMBEDDING_CACHE_VERSION)
+            .unwrap();
         drop(conn);
 
         let error = match ImageIndex::open(
@@ -1389,25 +1356,31 @@ mod tests {
 
         insert(&mut index, &file);
 
-        assert_eq!(index.all_embeddings(Path::new("")).unwrap()[0].path, path);
+        assert_eq!(
+            index.load_snapshot(Path::new("")).unwrap().relative_path(0),
+            path
+        );
     }
 
     #[test]
     fn invalid_cached_embedding_is_rejected() {
-        let index = ImageIndex::in_memory().unwrap();
-        index
-            .conn
+        let mut index = ImageIndex::in_memory().unwrap();
+        let transaction = index.conn.transaction().unwrap();
+        transaction
             .execute(
                 "INSERT INTO images (path, mtime_ns, size, embedding) VALUES (?1, 10, 20, ?2)",
                 params![b"bad.jpg", vec![0_u8; 2048]],
             )
             .unwrap();
+        bump_images_version(&transaction).unwrap();
+        transaction.commit().unwrap();
 
-        let error = index.all_embeddings(Path::new("")).unwrap_err();
+        let error = index.load_snapshot(Path::new("photos")).unwrap_err();
 
         assert!(matches!(
             error,
-            VisionGrepError::InvalidCachedImageEmbedding { .. }
+            VisionGrepError::InvalidCachedImageEmbedding { path, .. }
+                if path == Path::new("photos/bad.jpg")
         ));
     }
 
@@ -1427,6 +1400,7 @@ mod tests {
             .unwrap();
         let good = image_file(PathBuf::from("good.jpg"));
         let bad = image_file(PathBuf::from("bad.jpg"));
+        let version = index.images_version().unwrap();
 
         assert!(
             index
@@ -1442,7 +1416,8 @@ mod tests {
                 ])
                 .is_err()
         );
-        assert!(index.all_embeddings(Path::new("")).unwrap().is_empty());
+        assert!(index.load_snapshot(Path::new("")).unwrap().is_empty());
+        assert_eq!(index.images_version().unwrap(), version);
     }
 
     #[test]
@@ -1488,9 +1463,9 @@ mod tests {
         drop(staged);
 
         let original = open_disk_index(directory.path());
-        let records = original.all_embeddings(Path::new("")).unwrap();
+        let records = original.load_snapshot(Path::new("")).unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].path, original_file.relative_path);
+        assert_eq!(records.relative_path(0), original_file.relative_path);
         assert_eq!(
             original.query_embedding("cached query").unwrap(),
             Some(original_query)
@@ -1501,19 +1476,23 @@ mod tests {
     fn completed_staged_reindex_replaces_the_active_index() {
         let directory = tempfile::tempdir().unwrap();
         let old_file = image_file(PathBuf::from("old.jpg"));
-        {
+        let old_version = {
             let mut original = open_disk_index(directory.path());
             insert(&mut original, &old_file);
-        }
+            original.images_version().unwrap()
+        };
 
         let new_file = image_file(PathBuf::from("new.jpg"));
         let mut staged = create_staged_index(directory.path());
+        assert_ne!(staged.index_mut().images_version().unwrap(), old_version);
         insert(staged.index_mut(), &new_file);
+        let staged_version = staged.index_mut().images_version().unwrap();
         staged.install().unwrap();
         let installed = open_disk_index(directory.path());
 
-        let records = installed.all_embeddings(Path::new("")).unwrap();
+        let records = installed.load_snapshot(Path::new("")).unwrap();
+        assert_eq!(installed.images_version().unwrap(), staged_version);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].path, new_file.relative_path);
+        assert_eq!(records.relative_path(0), new_file.relative_path);
     }
 }
