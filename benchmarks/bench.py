@@ -19,9 +19,10 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
-    from . import aws, quality
+    from . import aws, calibration, quality
 else:
     import aws
+    import calibration
     import quality
 
 HERE = Path(__file__).resolve().parent
@@ -346,6 +347,32 @@ def quality_command(args):
         print(f'top-10 identical: {quality.top10_agreement(*all_runs):.4f}')
 
 
+def calibration_command(args):
+    sha = resolve(args.ref)
+    spec = HERE / 'corpora/quality-500.json'
+    path = CACHE / 'calibration' / f'{sha}-{digest(spec)[:12]}.json'
+    rows = inputs()
+    categories = {row['file_name']: set(row['category_ids']) for row in rows}
+    if path.is_file():
+        matrix = read(path)
+    else:
+        verify(rows)
+        queries = read(spec)['queries']
+        with tempfile.TemporaryDirectory(prefix='vg-calibration-', dir='/tmp') as tmp:
+            state = stage(Path(tmp), build(sha), rows)
+            matrix = calibration.collect(sha, state, queries, run)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        output = tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False)
+        temp = Path(output.name)
+        try:
+            with output:
+                json.dump(matrix, output)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    calibration.report(sha, matrix, categories)
+
+
 def add_compare_flags(parser):
     parser.add_argument('--samples', type=int, default=15)
     parser.add_argument('--scenarios', default=','.join(SCENARIOS[1:]))
@@ -360,6 +387,7 @@ def main():
     p.add_argument('ref')
     p.add_argument('cand')
     add_compare_flags(p)
+    sub.add_parser('calibration').add_argument('ref')
     p = sub.add_parser('quality')
     p.add_argument('ref')
     p.add_argument('cand', nargs='?')
@@ -391,6 +419,8 @@ def main():
             compare(args)
         elif args.action == 'quality':
             quality_command(args)
+        elif args.action == 'calibration':
+            calibration_command(args)
         elif args.action in ('aws-run', 'aws-script'):
             if args.action == 'aws-run':
                 aws.validate_compare_options(args.samples, args.scenarios)
