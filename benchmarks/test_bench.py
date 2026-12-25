@@ -7,7 +7,72 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from benchmarks import aws, bench, quality
+from benchmarks import aws, bench, calibration, quality
+
+
+class CalibrationTests(unittest.TestCase):
+    def test_robust_cutoff(self):
+        folder = calibration.summarize([0.1, 0.2, 0.5, 0.8], range(4), set())
+        self.assertAlmostEqual(calibration.robust_z(folder, 2), 0.35 + 2 * 1.4826 * 0.2)
+        flat = calibration.summarize([0.1, 0.1, 0.8], range(3), set())
+        self.assertEqual(calibration.robust_z(flat, 0), math.inf)
+
+    def test_top_ten(self):
+        scores = [i / 10 for i in range(11)]
+        folder = calibration.summarize(scores, range(11), {8})
+        self.assertEqual(folder.position, 2)
+        self.assertEqual(calibration.metrics(folder, 0.6), (5, True, 3))
+        self.assertEqual(calibration.metrics(folder, 0.9), (2, False, 2))
+        self.assertEqual(calibration.metrics(folder, 1.1), (0, False, 0))
+        absent = calibration.summarize(scores, range(11), set())
+        self.assertIsNone(absent.position)
+        self.assertEqual(calibration.metrics(absent, 0), (10, False, 10))
+
+    def test_sampling(self):
+        args = ([0, 1], list(range(2, 20)), 10, 1, 3)
+        columns = calibration.sample(*args)
+        self.assertEqual(columns, calibration.sample(*args))
+        self.assertEqual(len(set(columns)), 10)
+        self.assertEqual(len(set(columns) & {0, 1}), 1)
+
+    def test_intent_split(self):
+        queries = [dict(intent=intent, kind='category', modality='text', relevant=['a'],
+                        scores=[0.8] + [0.1] * 10) for intent in ('cat', 'cat', 'dog')]
+        train, test, _, _ = calibration.simulate(dict(images=list('abcdefghijk'), queries=queries), {})
+        left, right = train['text']['needle-10'], test['text']['needle-10']
+        self.assertTrue(left.keys().isdisjoint(right))
+        self.assertEqual(len((left | right)['cat']), 10)
+
+    def test_unrelated_images(self):
+        categories = {'a': {1}, 'ref': {1, 2}, 'b': {2, 3}, 'c': {3}}
+        query = dict(modality='image', scores=[0.8, None, 0.5, 0.2])
+        columns = calibration.unrelated_columns(list(categories), query, {0}, categories)
+        self.assertEqual(columns, [3])
+
+    def test_too_few_relevant_images(self):
+        query = dict(intent='cat', kind='category', modality='text',
+                     relevant=list(range(24)), scores=[0.1] * 60)
+        matrix = dict(images=list(range(60)), queries=[query])
+        _, _, skipped, _ = calibration.simulate(matrix, {})
+        self.assertEqual(skipped['dense-50'], 1)
+        self.assertEqual(skipped['dominant-50'], 1)
+
+    def test_intent_and_scenario_weights(self):
+        hit = calibration.summarize([0.8], [0], {0})
+        miss = calibration.summarize([0.1], [0], {0})
+        split = {'needle-10': {'cat': [hit, hit, hit, miss], 'dog': [miss]},
+                 'needle-50': {'cat': [hit]}, 'absent-10': {'dog': [miss]}}
+        false, hits, inspections = calibration.evaluate(calibration.weighted(split), calibration.fixed)
+        self.assertEqual(false, 0)
+        self.assertAlmostEqual(hits, (0.75 / 2 + 1) / 2)
+        self.assertAlmostEqual(inspections, (0.75 / 2 + 1) / 3)
+
+    def test_selection(self):
+        candidates = [(0.1, (0.11, 1.0, 1)), (0.2, (0.08, 0.9, 3)),
+                      (0.4, (0.09, 0.9, 2)), (0.3, (0.10000000001, 0.9, 2)),
+                      (0.5, (0.06, 0.8, 1))]
+        self.assertEqual(calibration.select(candidates, 0.10), 0.3)
+        self.assertIsNone(calibration.select(candidates, 0.05))
 
 
 class ComparisonTests(unittest.TestCase):

@@ -30,6 +30,14 @@ machine, and close other heavy applications while measuring. Quality reports
 retrieval metrics and, for two revisions, their differences and the fraction of
 queries with identical top-ten results.
 
+`python3 benchmarks/bench.py calibration REF` compares the fixed 0.25 cutoff
+with raw thresholds, robust z-scores and their combination, tuned separately
+for text and image queries at 5%, 10% and 25% false match budgets.
+The 500 photos include no screenshots. Simulated folders stop at 200 images,
+so they cannot show how high chance matches score at 100,000 images. Absences
+rely on COCO labels without exhaustive manual checks, and image queries use
+shared categories as an approximation of relevance.
+
 ## AWS
 
 Copy `aws-settings.example.json` outside the repository and fill in the existing
