@@ -14,6 +14,7 @@ use crate::application::{
 };
 use crate::error::VisionGrepError;
 use crate::model::{ArtifactVerification, Models, SessionLifetime};
+use crate::ranking::{Ranking, SearchResult};
 use crate::timing::TimingRecorder;
 
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -261,22 +262,32 @@ fn execute(
                 search_with_models(&request, models, Some(snapshots), on_event, &mut timing)?;
             // Converting results is response encoding, which the client reports as transport.
             let timing = timing.into_served();
-            let results = outcome
-                .results
-                .into_iter()
-                .map(|result| {
-                    let path = result
-                        .path
-                        .strip_prefix(request.path())
-                        .map_err(|_| io::Error::other("search result outside server root"))?;
-                    Ok(ResultItem {
-                        path: path.as_os_str().as_bytes().to_vec(),
-                        score: result.score,
-                    })
+            let to_item = |result: SearchResult| -> io::Result<ResultItem> {
+                let path = result
+                    .path
+                    .strip_prefix(request.path())
+                    .map_err(|_| io::Error::other("search result outside server root"))?;
+                Ok(ResultItem {
+                    path: path.as_os_str().as_bytes().to_vec(),
+                    score: result.score,
                 })
-                .collect::<Result<_, io::Error>>()?;
+            };
+            let (results, closest) = match outcome.ranking {
+                Ranking::Matches(results) => (
+                    results
+                        .into_iter()
+                        .map(to_item)
+                        .collect::<io::Result<_>>()?,
+                    None,
+                ),
+                Ranking::NoMatch { closest } => (Vec::new(), closest.map(to_item).transpose()?),
+            };
             Ok((
-                Response::Results { results, timing },
+                Response::Results {
+                    results,
+                    closest,
+                    timing,
+                },
                 outcome.pending_query_write,
             ))
         }

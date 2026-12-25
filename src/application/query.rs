@@ -4,6 +4,7 @@ use crate::embedding::{NormalizedEmbedding, embed_prepared_image, embed_text, pr
 use crate::error::VisionGrepError;
 use crate::index::{ImageIndex, IndexSnapshot, SearchRoot};
 use crate::model::{ArtifactEvent, Models};
+use crate::ranking::{DEFAULT_IMAGE_THRESHOLD, DEFAULT_TEXT_THRESHOLD, SimilarityThreshold};
 use crate::timing::{CacheState, Phase, TimingRecorder};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +27,13 @@ pub(super) struct PreparedQuery<'a> {
 }
 
 impl Query {
+    pub(crate) fn default_threshold(&self) -> SimilarityThreshold {
+        match self {
+            Self::Text(_) => DEFAULT_TEXT_THRESHOLD,
+            Self::Image(_) => DEFAULT_IMAGE_THRESHOLD,
+        }
+    }
+
     pub(crate) fn resolve(&self) -> Result<ResolvedQuery<'_>, VisionGrepError> {
         match self {
             Self::Text(text) => Ok(ResolvedQuery::Text(text)),

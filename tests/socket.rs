@@ -232,14 +232,22 @@ impl Drop for Server {
 fn cached_results_match_with_and_without_server_and_preserve_path_bytes() {
     let fixture = Fixture::new();
     let name = OsString::from_vec(b"photo-\xff.png".to_vec());
-    if !fixture.seed_cached_image(&name) {
-        return;
-    }
+    let (path, escaped): (&[u8], &str) = if fixture.seed_cached_image(&name) {
+        (b"./photos/photo-\xff.png", "./photos/photo-\\xff.png")
+    } else {
+        assert!(fixture.seed_cached_image(std::ffi::OsStr::new("photo.png")));
+        (b"./photos/photo.png", "./photos/photo.png")
+    };
     let found = fixture.search(&["--no-server", "--paths-only", "--threshold", "-1"]);
     let empty = fixture.search(&["--no-server", "--paths-only", "--threshold", "1"]);
     assert_eq!(found.status.code(), Some(0));
-    assert_eq!(found.stdout, b"./photos/photo-\xff.png\n");
+    assert_eq!(found.stdout, [path, b"\n"].concat());
     assert_eq!(empty.status.code(), Some(1));
+    assert!(empty.stdout.is_empty());
+    assert_eq!(
+        empty.stderr,
+        format!("no image reached the threshold 1; closest: 0.500 {escaped}\n").as_bytes()
+    );
     let _server = fixture.start_server();
     let served = fixture.search(&["--paths-only", "--threshold", "-1"]);
     let served_empty = fixture.search(&["--paths-only", "--threshold", "1"]);
@@ -247,15 +255,11 @@ fn cached_results_match_with_and_without_server_and_preserve_path_bytes() {
     assert_eq!(served.stdout, found.stdout);
     assert_eq!(served_empty.status.code(), empty.status.code());
     assert_eq!(served_empty.stdout, empty.stdout);
+    assert_eq!(served_empty.stderr, empty.stderr);
     let null = fixture.search(&["--null", "--threshold", "-1"]);
-    assert_eq!(null.stdout, b"./photos/photo-\xff.png\0");
-    assert_eq!(
-        fixture
-            .search(&["--json", "--threshold", "-1"])
-            .status
-            .code(),
-        Some(2)
-    );
+    assert_eq!(null.stdout, [path, b"\0"].concat());
+    let json = fixture.search(&["--json", "--threshold", "-1"]);
+    assert_status(&json, if path.contains(&0xff) { 2 } else { 0 });
 }
 
 fn phase_names(timing: &serde_json::Value) -> Vec<&str> {

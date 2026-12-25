@@ -9,11 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::address::socket_path;
-use super::protocol::{Event, Request, Response, Target, write_line};
+use super::protocol::{Event, Request, Response, ResultItem, Target, write_line};
 use crate::application::{SearchRequest, resolve_root};
 use crate::error::VisionGrepError;
 use crate::index::{IndexLocation, SearchRoot};
-use crate::ranking::SearchResult;
+use crate::ranking::{Ranking, SearchResult};
 use crate::timing::{Phase, TimingRecorder};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -25,7 +25,7 @@ pub(crate) fn search(
     request: &SearchRequest,
     on_event: impl FnMut(Event),
     timing: &mut TimingRecorder,
-) -> Result<Option<Vec<SearchResult>>, VisionGrepError> {
+) -> Result<Option<Ranking>, VisionGrepError> {
     // Validate locally first so errors name the user's paths and an invalid request starts no server.
     let validation_started = timing.start();
     let (root, target) = resolve_target(request.path(), request.index_path())?;
@@ -48,9 +48,10 @@ pub(crate) fn search(
     let request_started = timing.start();
     let reply = send_request(stream, &request, on_event)?;
     let round_trip = request_started.map(|started| started.elapsed());
-    let results = match reply {
+    let (results, closest) = match reply {
         Reply::Response(Response::Results {
             results,
+            closest,
             timing: served,
         }) => {
             match (served, round_trip) {
@@ -58,20 +59,25 @@ pub(crate) fn search(
                 (None, None) => {}
                 _ => return Err(invalid_response()),
             }
-            results
+            (results, closest)
         }
         Reply::Unanswered => return Ok(None),
         _ => return Err(invalid_response()),
     };
-    Ok(Some(
-        results
-            .into_iter()
-            .map(|result| SearchResult {
-                path: root.display_path().join(OsString::from_vec(result.path)),
-                score: result.score,
-            })
-            .collect(),
-    ))
+    let to_result = |item: ResultItem| SearchResult {
+        path: root.display_path().join(OsString::from_vec(item.path)),
+        score: item.score,
+    };
+    let ranking = if results.is_empty() {
+        Ranking::NoMatch {
+            closest: closest.map(to_result),
+        }
+    } else if closest.is_some() {
+        return Err(invalid_response());
+    } else {
+        Ranking::Matches(results.into_iter().map(to_result).collect())
+    };
+    Ok(Some(ranking))
 }
 
 pub(crate) fn index(
@@ -268,7 +274,7 @@ mod tests {
             Query::Image(query.clone()),
             directory.path().to_owned(),
             std::num::NonZeroUsize::MIN,
-            crate::ranking::DEFAULT_SIMILARITY_THRESHOLD,
+            crate::ranking::DEFAULT_IMAGE_THRESHOLD,
             CacheMode::Use,
             None,
             ArtifactVerification::Fast,

@@ -16,6 +16,7 @@ use crate::application::search_with_models;
 use crate::cli::{Cli, ServerAction, Subcommands, Terminal};
 use crate::error::VisionGrepError;
 use crate::model::Models;
+use crate::ranking::Ranking;
 use crate::timing::{Phase, TimingRecorder};
 
 fn main() {
@@ -62,7 +63,7 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
         crate::model::timing_metadata(),
     );
     let mut terminal = Terminal::new(command.output_format, command.quiet);
-    let socket_results = if !no_server && command.request.can_use_server() {
+    let socket_ranking = if !no_server && command.request.can_use_server() {
         shared_server::search(
             &command.request,
             |event| terminal.handle_server_event(event),
@@ -71,8 +72,8 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
     } else {
         None
     };
-    let (results, models) = match socket_results {
-        Some(results) => (results, None),
+    let (ranking, models) = match socket_ranking {
+        Some(ranking) => (ranking, None),
         None => {
             let models = Models::new(command.request.artifact_verification());
             let outcome = search_with_models(
@@ -87,13 +88,21 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
                 write.persist()?;
                 timing.record(Phase::QueryCacheWrite, write_started);
             }
-            (outcome.results, Some(models))
+            (outcome.ranking, Some(models))
         }
     };
-    let status = ExitStatus::from_has_matches(!results.is_empty());
+    let status = match &ranking {
+        Ranking::Matches(_) => ExitStatus::Found,
+        Ranking::NoMatch { closest } => {
+            if let Some(result) = closest {
+                terminal.write_closest(command.request.threshold(), result);
+            }
+            ExitStatus::NoMatches
+        }
+    };
 
     let output_started = timing.start();
-    let output = terminal.write_results(&results);
+    let output = terminal.write_results(ranking.matches());
     timing.record(Phase::OutputSerialization, output_started);
     drop(models);
     timing.finish();
@@ -125,14 +134,6 @@ enum ExitStatus {
 }
 
 impl ExitStatus {
-    fn from_has_matches(has_matches: bool) -> Self {
-        if has_matches {
-            Self::Found
-        } else {
-            Self::NoMatches
-        }
-    }
-
     fn code(self) -> i32 {
         match self {
             Self::Found => 0,

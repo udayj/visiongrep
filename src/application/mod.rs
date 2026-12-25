@@ -16,7 +16,7 @@ use crate::index::{
     SearchRoot, discover_images, embed_images, ingest_into_index,
 };
 use crate::model::{ArtifactEvent, ArtifactVerification, Models, embedding_contract};
-use crate::ranking::{Ranker, SearchResult, SimilarityThreshold};
+use crate::ranking::{Ranker, Ranking, SimilarityThreshold};
 use crate::timing::{CacheState, Phase, TimingRecorder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +98,7 @@ pub(crate) enum SearchEvent {
 }
 
 pub(crate) struct SearchOutcome {
-    pub(crate) results: Vec<SearchResult>,
+    pub(crate) ranking: Ranking,
     pub(crate) pending_query_write: Option<PendingQueryWrite>,
 }
 
@@ -116,7 +116,7 @@ impl PendingQueryWrite {
 }
 
 struct RankedQuery<'a> {
-    results: Vec<SearchResult>,
+    ranking: Ranking,
     embedding_to_persist: Option<(&'a str, NormalizedEmbedding)>,
 }
 
@@ -135,7 +135,7 @@ pub(crate) fn search_with_models(
 
     if request.cache_mode == CacheMode::Disabled {
         return Ok(SearchOutcome {
-            results: search_without_cache(&root, query, request, models, on_event, timing)?,
+            ranking: search_without_cache(&root, query, request, models, on_event, timing)?,
             pending_query_write: None,
         });
     }
@@ -165,7 +165,7 @@ fn search_without_cache(
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
-) -> Result<Vec<SearchResult>, VisionGrepError> {
+) -> Result<Ranking, VisionGrepError> {
     timing.set_index_cache_state(CacheState::NotApplicable);
     timing.set_query_cache_state(CacheState::NotApplicable);
     let files = discover(root, timing)?;
@@ -188,7 +188,7 @@ fn search_without_cache(
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    Ok(rank_query(root, &snapshot, prepared, request, timing).results)
+    Ok(rank_query(root, &snapshot, prepared, request, timing).ranking)
 }
 
 fn refresh_index(
@@ -302,7 +302,7 @@ fn search_cached(
     let ranked = rank_query(root, &snapshot, prepared, request, timing);
     if let Some((text, embedding)) = ranked.embedding_to_persist {
         return Ok(SearchOutcome {
-            results: ranked.results,
+            ranking: ranked.ranking,
             pending_query_write: Some(PendingQueryWrite {
                 index,
                 text: text.to_owned(),
@@ -315,7 +315,7 @@ fn search_cached(
     drop(index);
     timing.record(Phase::IndexClose, close_started);
     Ok(SearchOutcome {
-        results: ranked.results,
+        ranking: ranked.ranking,
         pending_query_write: None,
     })
 }
@@ -409,7 +409,7 @@ fn search_reindexed(
     staged.install()?;
     timing.record(Phase::IndexInstallation, installation_started);
     Ok(SearchOutcome {
-        results: ranked.results,
+        ranking: ranked.ranking,
         pending_query_write: None,
     })
 }
@@ -434,18 +434,18 @@ fn rank_query<'a>(
 ) -> RankedQuery<'a> {
     let Some(prepared) = prepared else {
         return RankedQuery {
-            results: Vec::new(),
+            ranking: Ranking::NoMatch { closest: None },
             embedding_to_persist: None,
         };
     };
-    let results = Ranker::new(&prepared.embedding, request.top, request.threshold).rank(
+    let ranking = Ranker::new(&prepared.embedding, request.top, request.threshold).rank(
         root,
         snapshot,
         prepared.excluded_row,
         timing,
     );
     RankedQuery {
-        results,
+        ranking,
         embedding_to_persist: prepared
             .text_to_persist
             .map(|text| (text, prepared.embedding)),
@@ -489,13 +489,13 @@ mod tests {
         request: &SearchRequest,
         on_event: &mut impl FnMut(SearchEvent),
         timing: &mut TimingRecorder,
-    ) -> Result<Vec<SearchResult>, VisionGrepError> {
+    ) -> Result<Ranking, VisionGrepError> {
         let models = Models::new(request.artifact_verification());
         let outcome = search_with_models(request, &models, None, on_event, timing)?;
         if let Some(write) = outcome.pending_query_write {
             write.persist()?;
         }
-        Ok(outcome.results)
+        Ok(outcome.ranking)
     }
 
     fn write_image(path: &Path) {
@@ -561,7 +561,7 @@ mod tests {
             Query::Image(query.to_owned()),
             root.to_owned(),
             NonZeroUsize::MIN,
-            crate::ranking::DEFAULT_SIMILARITY_THRESHOLD,
+            crate::ranking::DEFAULT_IMAGE_THRESHOLD,
             cache_mode,
             None,
             ArtifactVerification::Fast,
@@ -592,6 +592,7 @@ mod tests {
                 &mut timing,
             )
             .unwrap();
+            let results = results.matches();
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].path, directory.path().join("./duplicate.png"));
             assert_eq!(results[0].score, 1.0);
@@ -641,7 +642,7 @@ mod tests {
             )
             .unwrap();
             (
-                outcome.results.len(),
+                outcome.ranking.matches().len(),
                 timing.phase_invocations(Phase::CachedVectorLoadingDeserialization),
             )
         };
@@ -667,15 +668,15 @@ mod tests {
         seed_index(directory.path(), &[Path::new("query.png")]);
         let request = image_request(directory.path(), &query, CacheMode::Use);
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
-        assert!(
+        assert!(matches!(
             search(
                 &request,
                 &mut |_| panic!("unexpected model load"),
                 &mut timing
             )
-            .unwrap()
-            .is_empty()
-        );
+            .unwrap(),
+            Ranking::NoMatch { closest: None }
+        ));
     }
 
     #[test]
@@ -714,15 +715,15 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let request = image_request(root.path(), &query, mode);
             let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
-            assert!(
+            assert!(matches!(
                 search(
                     &request,
                     &mut |_| panic!("empty corpus should not need models"),
                     &mut timing
                 )
-                .unwrap()
-                .is_empty()
-            );
+                .unwrap(),
+                Ranking::NoMatch { closest: None }
+            ));
             let location = IndexLocation::resolve(root.path(), None).unwrap();
             if mode == CacheMode::Disabled {
                 assert!(!location.path().exists());
@@ -760,7 +761,7 @@ mod tests {
             Query::Text("robot".to_owned()),
             directory.path().to_owned(),
             NonZeroUsize::new(5).unwrap(),
-            crate::ranking::DEFAULT_SIMILARITY_THRESHOLD,
+            crate::ranking::DEFAULT_TEXT_THRESHOLD,
             CacheMode::Use,
             None,
             ArtifactVerification::Fast,
@@ -773,6 +774,7 @@ mod tests {
                 &mut timing
             )
             .unwrap()
+            .matches()
             .len(),
             1
         );
@@ -819,7 +821,7 @@ mod tests {
             Query::Text("robot".to_owned()),
             root.path().to_owned(),
             NonZeroUsize::new(5).unwrap(),
-            crate::ranking::DEFAULT_SIMILARITY_THRESHOLD,
+            crate::ranking::DEFAULT_TEXT_THRESHOLD,
             CacheMode::Use,
             Some(index_path.clone()),
             ArtifactVerification::Fast,
@@ -829,7 +831,10 @@ mod tests {
         let results = search(&request, &mut |_| {}, &mut timing);
         fs::set_permissions(root.path(), original_permissions).unwrap();
 
-        assert!(results.unwrap().is_empty());
+        assert!(matches!(
+            results.unwrap(),
+            Ranking::NoMatch { closest: None }
+        ));
         assert!(index_path.exists());
         assert!(!root.path().join(".visiongrep.db").exists());
     }

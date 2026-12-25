@@ -209,4 +209,42 @@ fn image_query_end_to_end() {
     assert_eq!(indexed_embeddings(&index), preserved);
     assert!(!models.join("datacomp_text_dynamic.onnx").exists());
     assert!(!models.join("datacomp_tokenizer.json").exists());
+
+    // Give both candidates a deterministic cosine of 0.5 against the cached query.
+    let embedding = |first: f32, second: f32| {
+        let mut values = [0.0; 512];
+        values[0] = first;
+        values[1] = second;
+        values
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    Connection::open(&index)
+        .unwrap()
+        .execute(
+            "UPDATE images SET embedding = CASE WHEN path = ?1 THEN ?2 ELSE ?3 END",
+            (
+                b"query.png".as_slice(),
+                embedding(1.0, 0.0),
+                embedding(0.5, 0.75_f32.sqrt()),
+            ),
+        )
+        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_visiongrep"));
+    model_cache::prevent_downloads(&mut command);
+    command
+        .current_dir(&corpus)
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["--no-server", "--quiet", "--json"])
+        .args(["--image", "query.png", "."]);
+    let default = command.output().unwrap();
+    assert_eq!(default.status.code(), Some(1));
+    assert_eq!(default.stdout, b"[]\n");
+    assert_eq!(
+        default.stderr,
+        b"no image reached the threshold 0.6; closest: 0.500 ./duplicate.png\n"
+    );
+    let lower = command.args(["--threshold", "0.25"]).output().unwrap();
+    assert_eq!(lower.status.code(), Some(0));
 }
