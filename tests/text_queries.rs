@@ -453,7 +453,7 @@ fn text_query_applies_top_and_threshold_and_returns_exit_one_for_no_matches() {
     assert_eq!(top.results.len(), 1);
     assert_eq!(top.results[0].path, all.results[0].path);
     assert!(all.results.iter().all(|result| result.score < 1.0));
-    for flags in [vec!["--json"], vec!["--paths-only"], vec!["--null"]] {
+    for flags in [vec![], vec!["--json"], vec!["--paths-only"], vec!["--null"]] {
         let json = flags == ["--json"];
         let output = fixture
             .text_command(QUERY)
@@ -463,7 +463,15 @@ fn text_query_applies_top_and_threshold_and_returns_exit_one_for_no_matches() {
             .unwrap();
         assert_status(&output, 1);
         assert_eq!(output.stdout, if json { b"[]\n".as_slice() } else { b"" });
-        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!(
+                "no image reached the threshold 1; closest: {:.3} {}\n",
+                all.results[0].score,
+                all.results[0].path.display()
+            )
+            .as_bytes()
+        );
     }
 }
 

@@ -8,7 +8,7 @@ use crate::application::SearchEvent;
 use crate::error::VisionGrepError;
 use crate::index::IngestEvent;
 use crate::model::ArtifactEvent;
-use crate::ranking::SearchResult;
+use crate::ranking::{SearchResult, SimilarityThreshold};
 use crate::shared_server::Event;
 
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +76,28 @@ impl Terminal {
         }
     }
 
+    /// Reports the closest candidate of a search that found no match.
+    pub(crate) fn write_closest(&self, threshold: SimilarityThreshold, result: &SearchResult) {
+        // The diagnostic is best effort: failing to write it, for example to a closed stderr,
+        // must not turn a completed no-match search into an operational error.
+        let _ = self.write_closest_to(&mut io::stderr().lock(), threshold, result);
+    }
+
+    fn write_closest_to(
+        &self,
+        output: &mut impl Write,
+        threshold: SimilarityThreshold,
+        result: &SearchResult,
+    ) -> io::Result<()> {
+        write!(
+            output,
+            "no image reached the threshold {threshold}; closest: {:.3} ",
+            result.score
+        )?;
+        write_escaped_path(output, &result.path)?;
+        writeln!(output)
+    }
+
     /// Serializes results to stdout without lossy path conversion.
     ///
     /// Text and paths-only formats write native Unix path bytes. JSON remains fallible because JSON
@@ -115,7 +137,7 @@ impl Terminal {
                 }
             }
             OutputFormat::Text => {
-                if !self.quiet {
+                if !self.quiet && !results.is_empty() {
                     writeln!(output, "score\tpath")?;
                 }
                 for result in results {
@@ -258,6 +280,35 @@ mod tests {
         // Completion is reported by the command's own summary line.
         assert_eq!(plain_progress_line(512, Some(512)), None);
         assert_eq!(plain_progress_line(256, None), None);
+    }
+
+    #[test]
+    fn quiet_closest_diagnostic_escapes_native_paths() {
+        let terminal = Terminal::new(OutputFormat::Json, true);
+        let path = PathBuf::from(OsString::from_vec(b"a\xff\n.png".to_vec()));
+        let mut output = Vec::new();
+        terminal
+            .write_closest_to(
+                &mut output,
+                crate::ranking::DEFAULT_IMAGE_THRESHOLD,
+                &result(path),
+            )
+            .unwrap();
+        assert_eq!(
+            output,
+            b"no image reached the threshold 0.6; closest: 0.500 a\\xff\\n.png\n"
+        );
+    }
+
+    #[test]
+    fn closest_diagnostic_prints_the_threshold_without_rounding() {
+        let terminal = Terminal::new(OutputFormat::Text, false);
+        let threshold = crate::ranking::SimilarityThreshold::try_from(0.2549).unwrap();
+        let mut output = Vec::new();
+        terminal
+            .write_closest_to(&mut output, threshold, &result(PathBuf::from("a.png")))
+            .unwrap();
+        assert!(output.starts_with(b"no image reached the threshold 0.2549;"));
     }
 
     #[test]

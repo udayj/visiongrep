@@ -7,7 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use super::terminal::OutputFormat;
 use crate::application::{CacheMode, Query, SearchRequest};
 use crate::model::ArtifactVerification;
-use crate::ranking::{DEFAULT_SIMILARITY_THRESHOLD, SimilarityThreshold};
+use crate::ranking::SimilarityThreshold;
 use crate::timing::TimingDestination;
 
 #[derive(Debug, Parser)]
@@ -50,8 +50,13 @@ pub(crate) struct Cli {
     )]
     top: NonZeroUsize,
 
-    #[arg(short = 't', long = "threshold", default_value_t = DEFAULT_SIMILARITY_THRESHOLD, allow_negative_numbers = true, help = "Minimum raw CLIP cosine similarity from -1.0 to 1.0")]
-    threshold: SimilarityThreshold,
+    #[arg(
+        short = 't',
+        long = "threshold",
+        allow_negative_numbers = true,
+        help = "Minimum raw CLIP cosine similarity from -1.0 to 1.0 (default: 0.25 for text, 0.60 for --image)"
+    )]
+    threshold: Option<SimilarityThreshold>,
 
     #[arg(
         long = "json",
@@ -218,12 +223,13 @@ impl Cli {
             OutputFormat::Text
         };
 
+        let threshold = self.threshold.unwrap_or_else(|| query.default_threshold());
         Ok(Command {
             request: SearchRequest::new(
                 query,
                 path,
                 self.top,
-                self.threshold,
+                threshold,
                 cache_mode,
                 self.index_path,
                 if self.verify_models {
@@ -391,11 +397,22 @@ mod tests {
     }
 
     #[test]
-    fn cli_accepts_a_negative_threshold() {
-        let cli =
-            Cli::try_parse_from(["visiongrep", "robot", "photos", "--threshold", "-1"]).unwrap();
-
-        assert_eq!(cli.threshold.get(), -1.0);
+    fn threshold_defaults_depend_on_query_and_allow_overrides() {
+        for (args, default) in [
+            (&["visiongrep", "robot", "photos"][..], 0.25),
+            (&["visiongrep", "--image", "robot.png", "photos"][..], 0.60),
+        ] {
+            let command = Cli::try_parse_from(args).unwrap().into_command().unwrap();
+            assert_eq!(command.request.threshold().get(), default);
+            for value in ["0.4", "-1"] {
+                let cli = Cli::try_parse_from(args.iter().copied().chain(["--threshold", value]))
+                    .unwrap();
+                assert_eq!(
+                    cli.into_command().unwrap().request.threshold().get(),
+                    value.parse::<f32>().unwrap()
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Raise the default `--image` threshold to 0.60 and keep text at 0.25. When no image meets
+  the threshold, report the closest candidate's score and path on stderr, even with `--quiet`.
+  Text output no longer prints its column header when nothing matches.
 - Reuse in-memory image index snapshots across searches in the shared server.
 - Run the text model only on a query's tokens instead of padding every query to 77. On an Apple
   M4 Pro, a novel text query on a warm shared server drops from 11.5 to 5.9 ms (`text_inference`

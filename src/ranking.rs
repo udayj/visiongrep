@@ -10,7 +10,8 @@ use crate::embedding::{NormalizedEmbedding, dot_product};
 use crate::index::{IndexSnapshot, SearchRoot};
 use crate::timing::{Phase, TimingRecorder};
 
-pub(crate) const DEFAULT_SIMILARITY_THRESHOLD: SimilarityThreshold = SimilarityThreshold(0.25);
+pub(crate) const DEFAULT_TEXT_THRESHOLD: SimilarityThreshold = SimilarityThreshold(0.25);
+pub(crate) const DEFAULT_IMAGE_THRESHOLD: SimilarityThreshold = SimilarityThreshold(0.60);
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
@@ -68,6 +69,21 @@ pub(crate) struct SearchResult {
     pub(crate) path: PathBuf,
 }
 
+#[derive(Debug)]
+pub(crate) enum Ranking {
+    Matches(Vec<SearchResult>),
+    NoMatch { closest: Option<SearchResult> },
+}
+
+impl Ranking {
+    pub(crate) fn matches(&self) -> &[SearchResult] {
+        match self {
+            Self::Matches(results) => results,
+            Self::NoMatch { .. } => &[],
+        }
+    }
+}
+
 pub(crate) struct Ranker<'a> {
     query_embedding: &'a NormalizedEmbedding,
     top: NonZeroUsize,
@@ -120,10 +136,11 @@ impl<'a> Ranker<'a> {
         images: &IndexSnapshot,
         excluded_row: Option<usize>,
         timing: &mut TimingRecorder,
-    ) -> Vec<SearchResult> {
+    ) -> Ranking {
         let top = self.top.get();
         let threshold = self.threshold.get();
         let mut heap = BinaryHeap::with_capacity(top.min(images.len()));
+        let mut closest = None;
         for row in 0..images.len() {
             if Some(row) == excluded_row {
                 continue;
@@ -131,13 +148,16 @@ impl<'a> Ranker<'a> {
             let scoring_started = timing.start();
             let score = dot_product(self.query_embedding.as_array(), images.embedding(row));
             timing.record(Phase::SimilarityScoring, scoring_started);
+            // The smallest pair is the best candidate, including path ties.
+            let candidate = (Reverse(Score(score)), images.relative_path(row));
             if score < threshold {
+                if heap.is_empty() && closest.as_ref().is_none_or(|best| candidate < *best) {
+                    closest = Some(candidate);
+                }
                 continue;
             }
 
             let selection_started = timing.start();
-            // Reverse the score so the max-heap root is the worst retained result.
-            let candidate = (Reverse(Score(score)), images.relative_path(row));
             if heap.len() < top {
                 heap.push(candidate);
             } else if let Some(mut worst) = heap.peek_mut()
@@ -149,17 +169,21 @@ impl<'a> Ranker<'a> {
         }
 
         let selection_started = timing.start();
-        let mut selected = heap.into_vec();
-        selected.sort_unstable();
-        let results = selected
-            .into_iter()
-            .map(|(Reverse(Score(score)), relative_path)| SearchResult {
-                score,
-                path: root.display_image_path(relative_path),
-            })
-            .collect();
+        let to_result = |(Reverse(Score(score)), relative_path)| SearchResult {
+            score,
+            path: root.display_image_path(relative_path),
+        };
+        let ranking = if heap.is_empty() {
+            Ranking::NoMatch {
+                closest: closest.map(to_result),
+            }
+        } else {
+            let mut selected = heap.into_vec();
+            selected.sort_unstable();
+            Ranking::Matches(selected.into_iter().map(to_result).collect())
+        };
         timing.record(Phase::TopKSelection, selection_started);
-        results
+        ranking
     }
 }
 
@@ -229,6 +253,7 @@ mod tests {
             &mut timing,
         );
 
+        let results = results.matches();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].path, Path::new(".").join("a.jpg"));
         assert_eq!(results[1].path, Path::new(".").join("b.jpg"));
@@ -252,6 +277,7 @@ mod tests {
             &mut timing,
         );
 
+        let results = results.matches();
         assert_eq!(results[0].path, Path::new(".").join("a/x.jpg"));
         assert_eq!(results[1].path, Path::new(".").join("a.jpg"));
     }
@@ -273,14 +299,37 @@ mod tests {
             &mut timing,
         );
 
+        let results = results.matches();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].path, Path::new(".").join("best.jpg"));
         assert_eq!(results[1].path, Path::new(".").join("weaker.jpg"));
-        assert!(
-            ranker
-                .rank(&root, &IndexSnapshot::default(), None, &mut timing)
-                .is_empty()
-        );
+        assert!(matches!(
+            ranker.rank(&root, &IndexSnapshot::default(), None, &mut timing),
+            Ranking::NoMatch { closest: None }
+        ));
+    }
+
+    #[test]
+    fn closest_skips_query_and_breaks_score_ties_by_path() {
+        let query = embedding(1.0, 0.0);
+        let images = IndexSnapshot::from_test_images(vec![
+            ("a.jpg".into(), embedding(0.6, 0.8)),
+            ("a/x.jpg".into(), embedding(0.6, 0.8)),
+            ("b.jpg".into(), embedding(0.0, 1.0)),
+            ("query.jpg".into(), embedding(1.0, 0.0)),
+        ]);
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
+        let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
+        let ranking =
+            Ranker::new(&query, top(1), threshold(0.9)).rank(&root, &images, Some(3), &mut timing);
+        let Ranking::NoMatch {
+            closest: Some(result),
+        } = ranking
+        else {
+            panic!("expected a closest candidate");
+        };
+        assert_eq!(result.path, Path::new("./a/x.jpg"));
+        assert_eq!(result.score, 0.6);
     }
 
     #[test]
@@ -302,8 +351,8 @@ mod tests {
             &mut timing,
         );
 
-        assert_eq!(accepted.len(), 1);
-        assert!(rejected.is_empty());
+        assert_eq!(accepted.matches().len(), 1);
+        assert!(matches!(rejected, Ranking::NoMatch { closest: Some(_) }));
     }
 
     fn rank_full_sort(
@@ -374,7 +423,7 @@ mod tests {
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
         for corpus_size in [10_000, 100_000] {
             let images = synthetic_images(corpus_size);
-            for threshold in [DEFAULT_SIMILARITY_THRESHOLD.get(), -1.0] {
+            for threshold in [DEFAULT_TEXT_THRESHOLD.get(), -1.0] {
                 for top in [5, 10, 100] {
                     let expected = rank_full_sort(&root, &query, &images, top, threshold);
                     let ranker = Ranker::new(
@@ -382,7 +431,8 @@ mod tests {
                         NonZeroUsize::new(top).unwrap(),
                         SimilarityThreshold::try_from(threshold).unwrap(),
                     );
-                    let actual = ranker.rank(&root, &images, None, &mut timing);
+                    let ranking = ranker.rank(&root, &images, None, &mut timing);
+                    let actual = ranking.matches();
                     assert_eq!(actual.len(), expected.len());
                     for (actual, expected) in actual.iter().zip(&expected) {
                         assert_eq!(actual.path, expected.path);

@@ -65,8 +65,15 @@ visiongrep "sunset" ./photos --no-cache
 visiongrep --help
 ```
 
-The default is up to five results with a minimum cosine similarity of `0.25`. Scores are
-similarities, not probabilities. Results go to stdout; progress and diagnostics go to stderr.
+By default, VisionGrep returns up to five results with a minimum cosine similarity of `0.25`
+for text or `0.60` for `--image`. Use `--threshold` to override either default. Results go to
+stdout. If no candidate meets the threshold, stderr shows the closest score and path when
+available, even with `--quiet`.
+
+```text
+no image reached the threshold 0.6; closest: 0.552 ./photos/IMG_1.jpg
+```
+
 Use `--null` for exact paths separated by NUL bytes, or `--quiet` to suppress progress.
 
 Place a search option before a query that is also a subcommand name, as in
@@ -106,9 +113,10 @@ Output for agents:
 
 - `--json` prints an array of `{"path": ..., "score": ...}` objects, highest score first.
 - `--paths-only` prints one path per line; `-0` separates exact paths with NUL bytes.
-- Exit code `1` means the search worked and nothing passed the threshold. The default threshold is
-  deliberately conservative, so an empty result is more likely than an unrelated guess. Use
-  `--threshold -1` to always get the top results.
+- Exit code `1` means no image met the threshold (default `0.25` for text, `0.60` for images).
+  JSON stays `[]`. Check stderr for the closest score and path, even with `--quiet`. There is
+  no closest image if the folder is empty or contains only the query image.
+- Use `--threshold -1` to get the top candidates regardless of score.
 - Progress, warnings and errors go to stderr only; `--quiet` suppresses progress.
 
 Requests using the same index wait for one another, including during `--reindex`. A message
@@ -118,11 +126,13 @@ A snippet to adapt for `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
 To find images by content, use `visiongrep "<description>" <dir> --json --top 10`, or
-`visiongrep --image <file> <dir> --json` for similar images. Exit code 1 means no image matched;
-retry with a different description or `--threshold 0.2` before concluding nothing matches.
+`visiongrep --image <file> <dir> --json` for similar images. Exit code 1 means no image matched.
+Check stderr for the closest score and path. For text, retry with a different description
+or `--threshold 0.2` before concluding nothing matches.
 If that retry returns only unrelated images, the image is not in the folder. Say so; do not open
 or scan images one by one to double-check.
-Scores are raw cosine similarities (around 0.25–0.35 for good matches), not probabilities.
+Scores are raw cosine similarities. Good text matches often score around 0.25–0.35.
+Similar images typically score about 0.6 or higher.
 Never pass `--reindex`.
 ```
 

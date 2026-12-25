@@ -81,6 +81,7 @@ pub(super) enum Response {
     Event(Event),
     Results {
         results: Vec<ResultItem>,
+        closest: Option<ResultItem>,
         /// Present only when the request asked for timing.
         timing: Option<ServedTiming>,
     },
@@ -198,6 +199,7 @@ mod tests {
                 path: b"a.png".to_vec(),
                 score: 0.5,
             }],
+            closest: None,
             timing: timing.into_served(),
         };
         let sent = serde_json::to_value(&response).unwrap();
@@ -214,16 +216,25 @@ mod tests {
     }
 
     #[test]
-    fn untimed_results_carry_no_timing() {
+    fn untimed_results_round_trip_closest_with_native_path_bytes() {
         let timing = TimingRecorder::new(false, crate::model::timing_metadata());
         let response = Response::Results {
             results: Vec::new(),
+            closest: Some(ResultItem {
+                path: b"a\xff.png".to_vec(),
+                score: 0.5,
+            }),
             timing: timing.into_served(),
         };
+        let sent = serde_json::to_value(response).unwrap();
         assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            json!({"Results": {"results": [], "timing": null}})
+            sent,
+            json!({"Results": {"results": [], "closest": {
+            "path": b"a\xff.png", "score": 0.5
+        }, "timing": null}})
         );
+        let received: Response = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(serde_json::to_value(received).unwrap(), sent);
     }
 
     #[test]
