@@ -152,6 +152,16 @@ fn image_query_end_to_end() {
     assert_eq!(indexed.invocations("model_session_construction"), 0);
     assert_eq!(indexed.invocations("vision_inference"), 0);
 
+    let flags = ["--image", other.to_str().unwrap()];
+    let pair = search_image(&corpus, &query, &cache, scratch.path(), &flags);
+    assert_eq!(pair.results.as_array().unwrap().len(), 1);
+    assert_eq!(pair.first_path(), duplicate);
+    assert_eq!(pair.invocations("vision_inference"), 0);
+    assert_eq!(pair.timing["environment"]["query_cache_state"], "hit");
+    let mixed = search_image(&corpus, &external, &cache, scratch.path(), &flags);
+    assert_eq!(mixed.invocations("vision_inference"), 1);
+    assert_ne!(mixed.timing["environment"]["query_cache_state"], "hit");
+
     let alias = scratch.path().join("query-alias.png");
     std::os::unix::fs::symlink(&query, &alias).unwrap();
     let aliased = search_image(&corpus, &alias, &cache, scratch.path(), &[]);

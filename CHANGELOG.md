@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Repeat `--image` up to eight times to rank by mean similarity and filter by the best match.
 - Add `--contact-sheet PATH` to save up to 36 matches as a numbered PNG grid in result order.
 
 ## 0.6.0

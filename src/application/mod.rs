@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use query::PreparedQuery;
-pub(crate) use query::{Query, ResolvedQuery};
+pub(crate) use query::{Query, References, ResolvedQuery};
 pub(crate) use snapshot_cache::SnapshotCache;
 
 use crate::embedding::NormalizedEmbedding;
@@ -443,27 +443,31 @@ fn rank_query<'a>(
     };
     match prepared {
         PreparedQuery::Image(image) => RankedQuery {
-            ranking: Ranker::new(&image.embedding, request.top, thresholds.image).rank(
+            ranking: Ranker::new(&image.embeddings, request.top, thresholds.image).rank(
                 root,
                 snapshot,
-                image.excluded_row,
+                &image.excluded_rows,
                 timing,
             ),
             embedding_to_persist: None,
         },
         PreparedQuery::Text(text) => {
-            let ranking = Ranker::new(&text.embedding, request.top, thresholds.text)
-                .rank(root, snapshot, None, timing);
+            let ranking = Ranker::new(
+                std::slice::from_ref(&text.embedding),
+                request.top,
+                thresholds.text,
+            )
+            .rank(root, snapshot, &[], timing);
             with_text(ranking, text)
         }
         PreparedQuery::TextAndImage { text, image } => {
-            let ranking = Ranker::new(&image.embedding, request.top, thresholds.image)
+            let ranking = Ranker::new(&image.embeddings, request.top, thresholds.image)
                 .rank_with_text(
                     &text.embedding,
                     thresholds.text,
                     root,
                     snapshot,
-                    image.excluded_row,
+                    &image.excluded_rows,
                     timing,
                 );
             with_text(ranking, text)
@@ -577,7 +581,7 @@ mod tests {
 
     fn image_request(root: &Path, query: &Path, cache_mode: CacheMode) -> SearchRequest {
         SearchRequest::new(
-            Query::Image(query.to_owned()),
+            Query::Image(query.to_owned().into()),
             root.to_owned(),
             NonZeroUsize::MIN,
             Thresholds::default(),

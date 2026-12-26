@@ -374,8 +374,7 @@ fn all_output_formats_match_for_a_cached_search() {
     }
 }
 
-#[test]
-fn combined_search_matches_server_for_results_and_closest() {
+fn image_search_fixture() -> Fixture {
     let fixture = Fixture::with_models();
     for (name, color) in [
         ("ref.png", [220, 10, 20]),
@@ -386,6 +385,12 @@ fn combined_search_matches_server_for_results_and_closest() {
             .save(fixture.corpus.join(name))
             .unwrap();
     }
+    fixture
+}
+
+#[test]
+fn combined_search_matches_server_for_results_and_closest() {
+    let fixture = image_search_fixture();
     let _server = fixture.start_server();
     for (threshold, status) in [("-1", 0), ("1", 1)] {
         let flags = [
@@ -421,6 +426,43 @@ fn combined_search_matches_server_for_results_and_closest() {
                 line.starts_with("no image reached both thresholds (image 1, text 1); closest: ")
             );
             assert!(line.contains(".png (image ") && line.ends_with(")\n"));
+        }
+    }
+}
+
+#[test]
+fn two_image_search_matches_server_for_results_and_closest() {
+    let fixture = image_search_fixture();
+    let _server = fixture.start_server();
+    for (threshold, status) in [("-1", 0), ("1", 1)] {
+        let mut command = fixture.command();
+        command.args([
+            "--image",
+            "photos/ref.png",
+            "./photos",
+            "--image",
+            "photos/blue.png",
+            "--json",
+            "--quiet",
+            "--threshold",
+            threshold,
+        ]);
+        let served = command.output().unwrap();
+        let local = command.arg("--no-server").output().unwrap();
+        assert_status(&local, status);
+        assert_status(&served, status);
+        assert_eq!(local.stdout, served.stdout);
+        assert_eq!(local.stderr, served.stderr);
+        if status == 0 {
+            let results: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+            assert_eq!(results.as_array().unwrap().len(), 1);
+            assert_eq!(results[0]["path"], "./photos/green.png");
+            assert!(results[0]["image_score"].is_number());
+            assert!(results[0].get("text_score").is_none());
+        } else {
+            let line = std::str::from_utf8(&local.stderr).unwrap();
+            assert!(line.starts_with("no image reached the threshold 1; closest: "));
+            assert!(line.contains("./photos/green.png (image ") && !line.contains("text"));
         }
     }
 }

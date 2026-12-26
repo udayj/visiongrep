@@ -35,7 +35,7 @@ build takes several minutes.
 Required model artifacts are downloaded automatically on first use. They are stored in
 `$XDG_CACHE_HOME/visiongrep/models/`, or `~/.cache/visiongrep/models/` when `XDG_CACHE_HOME` is unset
 or empty. Once the required models are cached, searches can run offline. An image query excludes
-the query image itself from results.
+all reference images from results.
 
 The DataComp CLIP vision model uses dynamic INT8 quantization, with the final projection and first
 transformer block kept in FP32. The FP32 text model runs only on a query's tokens rather than a
@@ -60,6 +60,7 @@ Removing `models/optimized/` causes the graphs to be rebuilt on subsequent use.
 ```sh
 visiongrep "sunset" ./photos --top 10 --threshold 0.3
 visiongrep "sunset" ./photos --json
+visiongrep --image a.jpg --image b.jpg ./photos --json
 visiongrep "at night" --image ref.jpg ./photos --json
 visiongrep "sunset" ./photos --paths-only
 visiongrep "sunset" ./photos --index-path ./photos.db
@@ -76,16 +77,23 @@ available, even with `--quiet`.
 no image reached the threshold 0.6; closest: 0.552 ./photos/IMG_1.jpg
 ```
 
+Give up to eight `--image` files to rank by mean cosine similarity across distinct references.
+A match passes the image threshold if any reference reaches it, and JSON reports that best
+cosine as `image_score` when there are several references. The `score` shown, in text output
+too, is the mean, so it can be below the threshold for an image that passed. Excluding matches
+with an “unlike” image is unsupported because it didn’t improve results in the benchmark.
+
 For “like this, but at night”, use `visiongrep "at night" --image ref.jpg ./photos`.
 A result must meet **both** cosine thresholds. An explicit `--threshold` sets both to the
 same value. Use `--threshold -1` to return the top candidates regardless of score.
 
-Combined searches rank by the sum of two robust z-scores. Each term uses
-`(cosine - median) / (1.4826 × MAD)`, where MAD is the median absolute deviation.
-Both statistics include all candidates before filtering and exclude the reference image.
+Combined searches rank by the sum of two robust z-scores. The image term uses the mean
+cosine across references. Each term uses `(value - median) / (1.4826 × MAD)`, where MAD is
+the median absolute deviation. Both statistics include all candidates before filtering and
+exclude all references.
 A term with zero MAD contributes zero. Text output and JSON report this sum as `score`. It is
 not a cosine and has no fixed range; in a small folder it can reach about 10.
-Only combined JSON results also include the raw cosines `image_score` and `text_score`.
+Combined JSON results include the best image and raw text cosines `image_score` and `text_score`.
 
 Use `--null` for exact paths separated by NUL bytes, or `--quiet` to suppress progress.
 
@@ -130,7 +138,7 @@ Output for agents:
 - `--paths-only` prints one path per line; `-0` separates exact paths with NUL bytes.
 - Exit code `1` means no image met the threshold (default `0.25` for text, `0.60` for images).
   JSON stays `[]`. Check stderr for the closest score and path, even with `--quiet`. There is
-  no closest image if the folder is empty or contains only the query image.
+  no closest image if the folder is empty or contains only reference images.
 - For `visiongrep "at night" --image ref.jpg DIR --json`, both raw cosines (`image_score`
   and `text_score`) must meet their thresholds. The ranking `score` is their robust z-score sum.
   An explicit `--threshold` applies to both terms. Use `--threshold -1` to get the top candidates
@@ -145,6 +153,7 @@ A snippet to adapt for `AGENTS.md` or `CLAUDE.md`:
 ```markdown
 To find images by content, use `visiongrep "<description>" <dir> --json --top 10`, or
 `visiongrep --image <file> <dir> --json` for similar images.
+For “more like these”, give several `--image` files.
 For “like this, but …”, use `visiongrep "<what to change>" --image <file> <dir> --json`.
 Add `--contact-sheet /tmp/sheet.png` and open the sheet to visually confirm matches by number.
 Combine text ideas into one phrase instead of running separate queries.
@@ -153,9 +162,10 @@ Check stderr for the closest score and path. For text, retry with a different de
 or `--threshold 0.2` before concluding nothing matches.
 If that retry returns only unrelated images, the image is not in the folder. Say so; do not open
 or scan images one by one to double-check.
-Single-term scores are raw cosine similarities. Good text matches often score around 0.25–0.35.
-Similar images typically score about 0.6 or higher. For combined searches, read the raw
-cosines in image_score and text_score. Use score only for ranking.
+Text scores are raw cosine similarities. Good text matches often score around 0.25–0.35.
+Similar images typically score about 0.6 or higher. For several references, image_score is
+the best cosine. For combined searches, read image_score and text_score for the raw cosines.
+Use score only for ranking.
 Never pass `--reindex`.
 ```
 

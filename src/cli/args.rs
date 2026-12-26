@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 
 use super::terminal::OutputFormat;
-use crate::application::{CacheMode, Query, SearchRequest};
+use crate::application::{CacheMode, Query, References, SearchRequest};
 use crate::model::ArtifactVerification;
 use crate::ranking::{SimilarityThreshold, Thresholds};
 use crate::timing::TimingDestination;
@@ -40,9 +40,9 @@ pub(crate) struct Cli {
     #[arg(
         long,
         value_name = "FILE",
-        help = "Find images similar to FILE, excluding FILE itself. Add a text query to require both matches"
+        help = "Find similar images, excluding the references. Repeat up to 8 times, optionally with text"
     )]
-    image: Option<PathBuf>,
+    image: Option<Vec<PathBuf>>,
 
     #[arg(
         required_unless_present = "image",
@@ -210,7 +210,12 @@ impl Cli {
             ));
         }
         let first = self.query_or_path.ok_or_else(missing_path)?;
-        let (query, path) = match (self.path, self.image) {
+        let references = self
+            .image
+            .map(References::new)
+            .transpose()
+            .map_err(|error| Self::command().error(ErrorKind::ValueValidation, error))?;
+        let (query, path) = match (self.path, references) {
             (Some(path), None) => (Query::Text(parse_query(first)?), path),
             (Some(path), Some(image)) => (
                 Query::TextAndImage {
@@ -458,9 +463,35 @@ mod tests {
             assert_eq!(command.request.path(), std::path::Path::new("."));
             assert_eq!(
                 command.request.query(),
-                &Query::Image("reference.png".into())
+                &Query::Image(PathBuf::from("reference.png").into())
             );
         }
+    }
+
+    #[test]
+    fn repeated_images_surround_positionals_and_count_before_deduplication() {
+        for positionals in [vec!["."], vec!["night", "."]] {
+            let args = ["visiongrep", "--image", "a"]
+                .into_iter()
+                .chain(positionals)
+                .chain(["--image", "b", "--image", "a"]);
+            let command = Cli::try_parse_from(args).unwrap().into_command().unwrap();
+            let image = match command.request.query() {
+                Query::Image(image) | Query::TextAndImage { image, .. } => image,
+                Query::Text(_) => panic!("missing images"),
+            };
+            assert_eq!(image.paths(), [PathBuf::from("a"), PathBuf::from("b")]);
+        }
+        let args = ["visiongrep", "."]
+            .into_iter()
+            .chain(["--image", "a"].into_iter().cycle().take(18));
+        let error = Cli::try_parse_from(args)
+            .unwrap()
+            .into_command()
+            .err()
+            .unwrap();
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.to_string().contains("--image"));
     }
 
     #[test]
@@ -477,14 +508,6 @@ mod tests {
             vec!["visiongrep"],
             vec!["visiongrep", "photos"],
             vec!["visiongrep", "--image", "reference.png"],
-            vec![
-                "visiongrep",
-                "--image",
-                "reference.png",
-                "photos",
-                "--image",
-                "other.png",
-            ],
             vec!["visiongrep", "--image"],
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "accepted {args:?}");
@@ -504,7 +527,7 @@ mod tests {
             OsString::from("photos"),
         ])
         .unwrap();
-        assert_eq!(cli.image, Some(PathBuf::from(image)));
+        assert_eq!(cli.image, Some(vec![PathBuf::from(image)]));
     }
 
     #[test]
@@ -519,7 +542,7 @@ mod tests {
                 command.request.query(),
                 &Query::TextAndImage {
                     text: "robot".into(),
-                    image: "ref.png".into()
+                    image: PathBuf::from("ref.png").into()
                 }
             );
         }
