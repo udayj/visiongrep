@@ -229,15 +229,21 @@ fn execute(
             target,
             query,
             top,
-            threshold,
+            thresholds,
             reindex,
             timing,
         } => {
             let query = match query {
-                protocol::Query::Text(text) if !text.trim().is_empty() => Query::Text(text),
-                protocol::Query::Text(_) => {
+                protocol::Query::Text(text) | protocol::Query::TextAndImage { text, .. }
+                    if text.trim().is_empty() =>
+                {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "blank query").into());
                 }
+                protocol::Query::Text(text) => Query::Text(text),
+                protocol::Query::TextAndImage { text, image } => Query::TextAndImage {
+                    text,
+                    image: absolute_path(image)?,
+                },
                 protocol::Query::Image(bytes) => Query::Image(absolute_path(bytes)?),
             };
             let (root, index) = target.into_paths()?;
@@ -245,7 +251,7 @@ fn execute(
                 query,
                 root,
                 top,
-                threshold,
+                thresholds,
                 if reindex {
                     CacheMode::Reindex
                 } else {
@@ -270,6 +276,7 @@ fn execute(
                 Ok(ResultItem {
                     path: path.as_os_str().as_bytes().to_vec(),
                     score: result.score,
+                    terms: result.terms,
                 })
             };
             let (results, closest) = match outcome.ranking {

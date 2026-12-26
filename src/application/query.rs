@@ -1,58 +1,72 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::embedding::{NormalizedEmbedding, embed_prepared_image, embed_text, prepare_image};
 use crate::error::VisionGrepError;
 use crate::index::{ImageIndex, IndexSnapshot, SearchRoot};
 use crate::model::{ArtifactEvent, Models};
-use crate::ranking::{DEFAULT_IMAGE_THRESHOLD, DEFAULT_TEXT_THRESHOLD, SimilarityThreshold};
 use crate::timing::{CacheState, Phase, TimingRecorder};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Query {
     Text(String),
     Image(PathBuf),
+    TextAndImage { text: String, image: PathBuf },
 }
 
 /// A query whose image path is canonical and names a readable regular file.
 pub(crate) enum ResolvedQuery<'a> {
     Text(&'a str),
     Image(PathBuf),
+    TextAndImage { text: &'a str, image: PathBuf },
 }
 
-/// A query embedding and its candidates after applying query-specific exclusions.
-pub(super) struct PreparedQuery<'a> {
+pub(super) struct ImageQuery {
     pub(super) embedding: NormalizedEmbedding,
     pub(super) excluded_row: Option<usize>,
+}
+
+pub(super) struct TextQuery<'a> {
+    pub(super) embedding: NormalizedEmbedding,
     pub(super) text_to_persist: Option<&'a str>,
 }
 
-impl Query {
-    pub(crate) fn default_threshold(&self) -> SimilarityThreshold {
-        match self {
-            Self::Text(_) => DEFAULT_TEXT_THRESHOLD,
-            Self::Image(_) => DEFAULT_IMAGE_THRESHOLD,
-        }
-    }
+pub(super) enum PreparedQuery<'a> {
+    Image(ImageQuery),
+    Text(TextQuery<'a>),
+    TextAndImage {
+        text: TextQuery<'a>,
+        image: ImageQuery,
+    },
+}
 
+impl Query {
     pub(crate) fn resolve(&self) -> Result<ResolvedQuery<'_>, VisionGrepError> {
         match self {
             Self::Text(text) => Ok(ResolvedQuery::Text(text)),
-            Self::Image(path) => {
-                let open_error = |source| VisionGrepError::QueryImageOpen {
-                    path: path.clone(),
-                    source,
-                };
-                let canonical = path.canonicalize().map_err(open_error)?;
-                if !std::fs::metadata(&canonical).map_err(open_error)?.is_file() {
-                    return Err(VisionGrepError::QueryImageNotFile { path: path.clone() });
-                }
-                // A cache hit must still reject an inaccessible query. Check the file type first
-                // so opening a pipe or other special file cannot block waiting for a writer.
-                std::fs::File::open(&canonical).map_err(open_error)?;
-                Ok(ResolvedQuery::Image(canonical))
-            }
+            Self::Image(path) => Ok(ResolvedQuery::Image(resolve_image(path)?)),
+            Self::TextAndImage { text, image } => Ok(ResolvedQuery::TextAndImage {
+                text,
+                image: resolve_image(image)?,
+            }),
         }
     }
+}
+
+fn resolve_image(path: &Path) -> Result<PathBuf, VisionGrepError> {
+    let open_error = |source| VisionGrepError::QueryImageOpen {
+        path: path.to_owned(),
+        source,
+    };
+    let canonical = path.canonicalize().map_err(open_error)?;
+    if !std::fs::metadata(&canonical).map_err(open_error)?.is_file() {
+        return Err(VisionGrepError::QueryImageNotFile {
+            path: path.to_owned(),
+        });
+    }
+    // A cache hit must still reject an inaccessible query. Check the file type first
+    // so opening a pipe or other special file cannot block waiting for a writer.
+    std::fs::File::open(&canonical).map_err(open_error)?;
+    Ok(canonical)
 }
 
 impl<'a> ResolvedQuery<'a> {
@@ -70,56 +84,78 @@ impl<'a> ResolvedQuery<'a> {
         on_event: &mut impl FnMut(ArtifactEvent),
         timing: &mut TimingRecorder,
     ) -> Result<Option<PreparedQuery<'a>>, VisionGrepError> {
-        let prepared = match self {
-            Self::Text(text) => {
-                if images.is_empty() {
+        let (text, image) = match self {
+            Self::Text(_) if images.is_empty() => return Ok(None),
+            Self::Text(text) => (text, None),
+            Self::Image(path) => {
+                return Ok(prepare_image_query(
+                    &path, root, images, index, models, on_event, timing,
+                )?
+                .map(PreparedQuery::Image));
+            }
+            Self::TextAndImage { text, image } => {
+                let Some(image) =
+                    prepare_image_query(&image, root, images, index, models, on_event, timing)?
+                else {
+                    return Ok(None);
+                };
+                if images.len() == 1 && image.excluded_row.is_some() {
                     return Ok(None);
                 }
-                let (embedding, needs_persisting) =
-                    prepare_text(text, index, models, on_event, timing)?;
-                PreparedQuery {
-                    embedding,
-                    excluded_row: None,
-                    text_to_persist: needs_persisting.then_some(text),
-                }
-            }
-            Self::Image(path) => {
-                timing.set_query_cache_state(CacheState::NotApplicable);
-                // Discovery does not follow symlinks. The canonical query path can also match
-                // when supplied through a symlink or a differently spelled search root.
-                let excluded_row = path
-                    .strip_prefix(root.filesystem_path())
-                    .ok()
-                    .and_then(|relative_path| images.find(relative_path));
-                let embedding = match excluded_row {
-                    Some(row) => {
-                        if index.is_some() {
-                            timing.set_query_cache_state(CacheState::Hit);
-                        }
-                        images.copy_embedding(row)
-                    }
-                    None => {
-                        // A corrupt query is an error even when there are no candidates to rank.
-                        let prepared = prepare_image(&path, timing.is_enabled())?;
-                        if images.is_empty() {
-                            return Ok(None);
-                        }
-                        // Only discovered corpus images belong in the persistent image index.
-                        models.with_vision(on_event, timing, |session, timing| {
-                            embed_prepared_image(prepared, session, timing)
-                        })?
-                    }
-                };
-                PreparedQuery {
-                    embedding,
-                    excluded_row,
-                    text_to_persist: None,
-                }
+                (text, Some(image))
             }
         };
-
-        Ok(Some(prepared))
+        let (embedding, needs_persisting) = prepare_text(text, index, models, on_event, timing)?;
+        let text = TextQuery {
+            embedding,
+            text_to_persist: needs_persisting.then_some(text),
+        };
+        Ok(Some(match image {
+            Some(image) => PreparedQuery::TextAndImage { text, image },
+            None => PreparedQuery::Text(text),
+        }))
     }
+}
+
+fn prepare_image_query(
+    path: &Path,
+    root: &SearchRoot,
+    images: &IndexSnapshot,
+    index: Option<&ImageIndex>,
+    models: &Models,
+    on_event: &mut impl FnMut(ArtifactEvent),
+    timing: &mut TimingRecorder,
+) -> Result<Option<ImageQuery>, VisionGrepError> {
+    timing.set_query_cache_state(CacheState::NotApplicable);
+    // Discovery does not follow symlinks. The canonical query path can also match
+    // when supplied through a symlink or a differently spelled search root.
+    let excluded_row = path
+        .strip_prefix(root.filesystem_path())
+        .ok()
+        .and_then(|relative_path| images.find(relative_path));
+    let embedding = match excluded_row {
+        Some(row) => {
+            if index.is_some() {
+                timing.set_query_cache_state(CacheState::Hit);
+            }
+            images.copy_embedding(row)
+        }
+        None => {
+            // A corrupt query is an error even when there are no candidates to rank.
+            let prepared = prepare_image(path, timing.is_enabled())?;
+            if images.is_empty() {
+                return Ok(None);
+            }
+            // Only discovered corpus images belong in the persistent image index.
+            models.with_vision(on_event, timing, |session, timing| {
+                embed_prepared_image(prepared, session, timing)
+            })?
+        }
+    };
+    Ok(Some(ImageQuery {
+        embedding,
+        excluded_row,
+    }))
 }
 
 fn prepare_text(
@@ -263,6 +299,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let PreparedQuery::Image(prepared) = prepared else {
+            panic!("expected image query")
+        };
         let excluded_row = prepared.excluded_row.unwrap();
         assert_eq!(images.relative_path(excluded_row), query_name);
         assert_eq!(prepared.embedding, embedding());

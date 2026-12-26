@@ -4,11 +4,11 @@ use std::path::Path;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::application::SearchEvent;
+use crate::application::{Query, SearchEvent};
 use crate::error::VisionGrepError;
 use crate::index::IngestEvent;
 use crate::model::ArtifactEvent;
-use crate::ranking::{SearchResult, SimilarityThreshold};
+use crate::ranking::{SearchResult, Thresholds};
 use crate::shared_server::Event;
 
 #[derive(Debug, Clone, Copy)]
@@ -77,24 +77,46 @@ impl Terminal {
     }
 
     /// Reports the closest candidate of a search that found no match.
-    pub(crate) fn write_closest(&self, threshold: SimilarityThreshold, result: &SearchResult) {
+    pub(crate) fn write_closest(
+        &self,
+        query: &Query,
+        thresholds: Thresholds,
+        result: &SearchResult,
+    ) {
         // The diagnostic is best effort: failing to write it, for example to a closed stderr,
         // must not turn a completed no-match search into an operational error.
-        let _ = self.write_closest_to(&mut io::stderr().lock(), threshold, result);
+        let _ = self.write_closest_to(&mut io::stderr().lock(), query, thresholds, result);
     }
 
     fn write_closest_to(
         &self,
         output: &mut impl Write,
-        threshold: SimilarityThreshold,
+        query: &Query,
+        thresholds: Thresholds,
         result: &SearchResult,
     ) -> io::Result<()> {
-        write!(
-            output,
-            "no image reached the threshold {threshold}; closest: {:.3} ",
-            result.score
-        )?;
+        match query {
+            Query::Text(_) => write!(output, "no image reached the threshold {}", thresholds.text)?,
+            Query::Image(_) => write!(
+                output,
+                "no image reached the threshold {}",
+                thresholds.image
+            )?,
+            Query::TextAndImage { .. } => write!(
+                output,
+                "no image reached both thresholds (image {}, text {})",
+                thresholds.image, thresholds.text
+            )?,
+        }
+        write!(output, "; closest: {:.3} ", result.score)?;
         write_escaped_path(output, &result.path)?;
+        if let Some(terms) = result.terms {
+            write!(
+                output,
+                " (image {:.3}, text {:.3})",
+                terms.image_score, terms.text_score
+            )?;
+        }
         writeln!(output)
     }
 
@@ -262,7 +284,11 @@ mod tests {
     use super::*;
 
     fn result(path: PathBuf) -> SearchResult {
-        SearchResult { score: 0.5, path }
+        SearchResult {
+            score: 0.5,
+            path,
+            terms: None,
+        }
     }
 
     #[test]
@@ -290,7 +316,8 @@ mod tests {
         terminal
             .write_closest_to(
                 &mut output,
-                crate::ranking::DEFAULT_IMAGE_THRESHOLD,
+                &Query::Image("ref.png".into()),
+                Thresholds::default(),
                 &result(path),
             )
             .unwrap();
@@ -301,12 +328,42 @@ mod tests {
     }
 
     #[test]
+    fn combined_closest_escapes_native_paths_and_reports_raw_scores() {
+        let terminal = Terminal::new(OutputFormat::Json, true);
+        let mut output = Vec::new();
+        let query = Query::TextAndImage {
+            text: "night".into(),
+            image: "ref.png".into(),
+        };
+        let closest = SearchResult {
+            path: OsString::from_vec(b"a\xff\n.png".to_vec()).into(),
+            score: 0.812,
+            terms: Some(crate::ranking::TermScores {
+                image_score: 0.612,
+                text_score: 0.214,
+            }),
+        };
+        terminal
+            .write_closest_to(&mut output, &query, Thresholds::default(), &closest)
+            .unwrap();
+        assert_eq!(output,b"no image reached both thresholds (image 0.6, text 0.25); closest: 0.812 a\\xff\\n.png (image 0.612, text 0.214)\n");
+    }
+
+    #[test]
     fn closest_diagnostic_prints_the_threshold_without_rounding() {
         let terminal = Terminal::new(OutputFormat::Text, false);
         let threshold = crate::ranking::SimilarityThreshold::try_from(0.2549).unwrap();
         let mut output = Vec::new();
         terminal
-            .write_closest_to(&mut output, threshold, &result(PathBuf::from("a.png")))
+            .write_closest_to(
+                &mut output,
+                &Query::Text("night".into()),
+                Thresholds {
+                    text: threshold,
+                    ..Thresholds::default()
+                },
+                &result(PathBuf::from("a.png")),
+            )
             .unwrap();
         assert!(output.starts_with(b"no image reached the threshold 0.2549;"));
     }

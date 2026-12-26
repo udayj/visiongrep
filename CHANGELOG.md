@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Combine text and a reference image with `visiongrep "at night" --image ref.jpg ./photos`.
+  Results must pass both thresholds and are ranked by the sum of robust z-scores. Combined
+  JSON results include both raw cosines as `image_score` and `text_score`.
 - Raise the default `--image` threshold to 0.60 and keep text at 0.25. When no image meets
   the threshold, report the closest candidate's score and path on stderr, even with `--quiet`.
   Text output no longer prints its column header when nothing matches.

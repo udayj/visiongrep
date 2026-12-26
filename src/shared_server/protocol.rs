@@ -10,7 +10,7 @@ use crate::application::{ResolvedQuery, SearchEvent};
 use crate::error::VisionGrepError;
 use crate::index::{IndexLocation, IngestEvent, SearchRoot};
 use crate::model::ArtifactEvent;
-use crate::ranking::SimilarityThreshold;
+use crate::ranking::{TermScores, Thresholds};
 use crate::timing::ServedTiming;
 
 #[derive(Serialize, Deserialize)]
@@ -20,7 +20,7 @@ pub(super) enum Request {
         target: Target,
         query: Query,
         top: NonZeroUsize,
-        threshold: SimilarityThreshold,
+        thresholds: Thresholds,
         reindex: bool,
         /// Asks the server to measure the search and return its phases with the results.
         timing: bool,
@@ -65,11 +65,16 @@ pub(super) fn absolute_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 pub(super) enum Query {
     Text(String),
     Image(Vec<u8>),
+    TextAndImage { text: String, image: Vec<u8> },
 }
 
 impl From<ResolvedQuery<'_>> for Query {
     fn from(query: ResolvedQuery<'_>) -> Self {
         match query {
+            ResolvedQuery::TextAndImage { text, image } => Self::TextAndImage {
+                text: text.to_owned(),
+                image: image.into_os_string().into_vec(),
+            },
             ResolvedQuery::Text(text) => Self::Text(text.to_owned()),
             ResolvedQuery::Image(path) => Self::Image(path.into_os_string().into_vec()),
         }
@@ -94,6 +99,8 @@ pub(super) enum Response {
 pub(super) struct ResultItem {
     pub(super) path: Vec<u8>,
     pub(super) score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) terms: Option<TermScores>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,9 +171,9 @@ mod tests {
         let valid = json!({
             "Search": {
                 "target": {"root": [47], "index": [47, 255]},
-                "query": {"Image": [47, 255]},
+                "query": {"TextAndImage": {"text":"night", "image":[47, 255]}},
                 "top": 5,
-                "threshold": -1.0,
+                "thresholds": {"text": -1.0, "image":0.5},
                 "reindex": false,
                 "timing": true,
             }
@@ -176,7 +183,8 @@ mod tests {
 
         for (field, value) in [
             ("top", json!(0)),
-            ("threshold", json!(1.01)),
+            ("thresholds", json!({"text":0.25,"image":1.01})),
+            ("thresholds", json!({"text":-1.01,"image":0.5})),
             ("timing", json!("yes")),
         ] {
             let mut invalid = valid.clone();
@@ -198,11 +206,19 @@ mod tests {
             results: vec![ResultItem {
                 path: b"a.png".to_vec(),
                 score: 0.5,
+                terms: Some(TermScores {
+                    image_score: 0.75,
+                    text_score: 0.25,
+                }),
             }],
             closest: None,
             timing: timing.into_served(),
         };
         let sent = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            sent["Results"]["results"][0]["terms"],
+            json!({"image_score":0.75,"text_score":0.25})
+        );
         let timing = &sent["Results"]["timing"];
         assert_eq!(
             timing["phases"]["text_inference"],
@@ -223,6 +239,7 @@ mod tests {
             closest: Some(ResultItem {
                 path: b"a\xff.png".to_vec(),
                 score: 0.5,
+                terms: None,
             }),
             timing: timing.into_served(),
         };

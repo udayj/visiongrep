@@ -95,7 +95,11 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
         Ranking::Matches(_) => ExitStatus::Found,
         Ranking::NoMatch { closest } => {
             if let Some(result) = closest {
-                terminal.write_closest(command.request.threshold(), result);
+                terminal.write_closest(
+                    command.request.query(),
+                    command.request.thresholds(),
+                    result,
+                );
             }
             ExitStatus::NoMatches
         }

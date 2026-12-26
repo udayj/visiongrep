@@ -375,6 +375,57 @@ fn all_output_formats_match_for_a_cached_search() {
 }
 
 #[test]
+fn combined_search_matches_server_for_results_and_closest() {
+    let fixture = Fixture::with_models();
+    for (name, color) in [
+        ("ref.png", [220, 10, 20]),
+        ("blue.png", [10, 20, 220]),
+        ("green.png", [10, 210, 30]),
+    ] {
+        RgbImage::from_pixel(32, 32, Rgb(color))
+            .save(fixture.corpus.join(name))
+            .unwrap();
+    }
+    let _server = fixture.start_server();
+    for (threshold, status) in [("-1", 0), ("1", 1)] {
+        let flags = [
+            "--image",
+            "photos/ref.png",
+            "--json",
+            "--quiet",
+            "--threshold",
+            threshold,
+        ];
+        let local = fixture
+            .search_command(&flags)
+            .arg("--no-server")
+            .output()
+            .unwrap();
+        let served = fixture.search(&flags);
+        assert_status(&local, status);
+        assert_eq!(local.status.code(), served.status.code());
+        assert_eq!(local.stdout, served.stdout);
+        assert_eq!(local.stderr, served.stderr);
+        if status == 0 {
+            assert!(local.stderr.is_empty());
+            let results: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+            assert_eq!(results.as_array().unwrap().len(), 2);
+            for result in results.as_array().unwrap() {
+                assert_ne!(result["path"], "./photos/ref.png");
+                assert!(result["image_score"].is_number() && result["text_score"].is_number());
+            }
+        } else {
+            assert_eq!(local.stdout, b"[]\n");
+            let line = std::str::from_utf8(&local.stderr).unwrap();
+            assert!(
+                line.starts_with("no image reached both thresholds (image 1, text 1); closest: ")
+            );
+            assert!(line.contains(".png (image ") && line.ends_with(")\n"));
+        }
+    }
+}
+
+#[test]
 fn relative_query_image_is_resolved_in_client_directory() {
     let fixture = Fixture::new();
     let mut name = OsString::from_vec(b"query-\xff.png".to_vec());
@@ -575,7 +626,7 @@ fn stop_replies_before_an_in_flight_request_finishes_and_then_removes_the_socket
             },
             "query": { "Text": QUERY },
             "top": 5,
-            "threshold": -1.0,
+            "thresholds": {"text": -1.0, "image": -1.0},
             "reindex": false,
             "timing": false,
         }

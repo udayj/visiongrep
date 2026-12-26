@@ -16,7 +16,7 @@ use crate::index::{
     SearchRoot, discover_images, embed_images, ingest_into_index,
 };
 use crate::model::{ArtifactEvent, ArtifactVerification, Models, embedding_contract};
-use crate::ranking::{Ranker, Ranking, SimilarityThreshold};
+use crate::ranking::{Ranker, Ranking, Thresholds};
 use crate::timing::{CacheState, Phase, TimingRecorder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub(crate) struct SearchRequest {
     query: Query,
     path: PathBuf,
     top: NonZeroUsize,
-    threshold: SimilarityThreshold,
+    thresholds: Thresholds,
     cache_mode: CacheMode,
     index_path: Option<PathBuf>,
     artifact_verification: ArtifactVerification,
@@ -41,7 +41,7 @@ impl SearchRequest {
         query: Query,
         path: PathBuf,
         top: NonZeroUsize,
-        threshold: SimilarityThreshold,
+        thresholds: Thresholds,
         cache_mode: CacheMode,
         index_path: Option<PathBuf>,
         artifact_verification: ArtifactVerification,
@@ -50,7 +50,7 @@ impl SearchRequest {
             query,
             path,
             top,
-            threshold,
+            thresholds,
             cache_mode,
             index_path,
             artifact_verification,
@@ -86,8 +86,8 @@ impl SearchRequest {
         self.top
     }
 
-    pub(crate) fn threshold(&self) -> SimilarityThreshold {
-        self.threshold
+    pub(crate) fn thresholds(&self) -> Thresholds {
+        self.thresholds
     }
 }
 
@@ -388,7 +388,7 @@ fn search_reindexed(
         )?;
     }
     let snapshot = load_snapshot(index, root, timing)?;
-    let mut prepared = query.prepare(
+    let prepared = query.prepare(
         root,
         &snapshot,
         Some(index),
@@ -396,14 +396,12 @@ fn search_reindexed(
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    if let Some(prepared) = &mut prepared
-        && let Some(text) = prepared.text_to_persist.take()
-    {
+    let ranked = rank_query(root, &snapshot, prepared, request, timing);
+    if let Some((text, embedding)) = ranked.embedding_to_persist {
         let write_started = timing.start();
-        index.upsert_query_embedding(text, &prepared.embedding)?;
+        index.upsert_query_embedding(text, &embedding)?;
         timing.record(Phase::QueryCacheWrite, write_started);
     }
-    let ranked = rank_query(root, &snapshot, prepared, request, timing);
     drop(snapshot);
     let installation_started = timing.start();
     staged.install()?;
@@ -438,17 +436,38 @@ fn rank_query<'a>(
             embedding_to_persist: None,
         };
     };
-    let ranking = Ranker::new(&prepared.embedding, request.top, request.threshold).rank(
-        root,
-        snapshot,
-        prepared.excluded_row,
-        timing,
-    );
-    RankedQuery {
+    let thresholds = request.thresholds;
+    let with_text = |ranking, text: query::TextQuery<'a>| RankedQuery {
         ranking,
-        embedding_to_persist: prepared
-            .text_to_persist
-            .map(|text| (text, prepared.embedding)),
+        embedding_to_persist: text.text_to_persist.map(|query| (query, text.embedding)),
+    };
+    match prepared {
+        PreparedQuery::Image(image) => RankedQuery {
+            ranking: Ranker::new(&image.embedding, request.top, thresholds.image).rank(
+                root,
+                snapshot,
+                image.excluded_row,
+                timing,
+            ),
+            embedding_to_persist: None,
+        },
+        PreparedQuery::Text(text) => {
+            let ranking = Ranker::new(&text.embedding, request.top, thresholds.text)
+                .rank(root, snapshot, None, timing);
+            with_text(ranking, text)
+        }
+        PreparedQuery::TextAndImage { text, image } => {
+            let ranking = Ranker::new(&image.embedding, request.top, thresholds.image)
+                .rank_with_text(
+                    &text.embedding,
+                    thresholds.text,
+                    root,
+                    snapshot,
+                    image.excluded_row,
+                    timing,
+                );
+            with_text(ranking, text)
+        }
     }
 }
 
@@ -561,7 +580,7 @@ mod tests {
             Query::Image(query.to_owned()),
             root.to_owned(),
             NonZeroUsize::MIN,
-            crate::ranking::DEFAULT_IMAGE_THRESHOLD,
+            Thresholds::default(),
             cache_mode,
             None,
             ArtifactVerification::Fast,
@@ -761,7 +780,7 @@ mod tests {
             Query::Text("robot".to_owned()),
             directory.path().to_owned(),
             NonZeroUsize::new(5).unwrap(),
-            crate::ranking::DEFAULT_TEXT_THRESHOLD,
+            Thresholds::default(),
             CacheMode::Use,
             None,
             ArtifactVerification::Fast,
@@ -821,7 +840,7 @@ mod tests {
             Query::Text("robot".to_owned()),
             root.path().to_owned(),
             NonZeroUsize::new(5).unwrap(),
-            crate::ranking::DEFAULT_TEXT_THRESHOLD,
+            Thresholds::default(),
             CacheMode::Use,
             Some(index_path.clone()),
             ArtifactVerification::Fast,
