@@ -19,11 +19,12 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
-    from . import aws, calibration, fusion, quality
+    from . import aws, calibration, fusion, multi_image, quality
 else:
     import aws
     import calibration
     import fusion
+    import multi_image
     import quality
 
 HERE = Path(__file__).resolve().parent
@@ -348,7 +349,7 @@ def quality_command(args):
         print(f'top-10 identical: {quality.top10_agreement(*all_runs):.4f}')
 
 
-def cached_matrix(sha, rows, queries, key):
+def cached_matrix(sha, rows, key, collect):
     path = CACHE / 'calibration' / f'{sha}-{key}.json'
     if path.is_file():
         matrix = read(path)
@@ -356,7 +357,7 @@ def cached_matrix(sha, rows, queries, key):
         verify(rows)
         with tempfile.TemporaryDirectory(prefix='vg-calibration-', dir='/tmp') as tmp:
             state = stage(Path(tmp), build(sha), rows)
-            matrix = calibration.collect(sha, state, queries, run)
+            matrix = collect(state, run)
         path.parent.mkdir(parents=True, exist_ok=True)
         output = tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False)
         temp = Path(output.name)
@@ -374,7 +375,8 @@ def calibration_inputs(ref):
     rows = inputs()
     spec = HERE / 'corpora/quality-500.json'
     queries = read(spec)['queries']
-    matrix = cached_matrix(sha, rows, queries, digest(spec)[:12])
+    matrix = cached_matrix(sha, rows, digest(spec)[:12],
+                           lambda state, run: calibration.collect(sha, state, queries, run))
     return sha, rows, queries, matrix
 
 
@@ -388,8 +390,19 @@ def fusion_command(args):
     sha, rows, queries, matrix = calibration_inputs(args.ref)
     groups, phrases, text, images = fusion.prepare(matrix, queries, rows)
     key = hashlib.sha256(json.dumps(phrases).encode()).hexdigest()[:12]
-    scores = cached_matrix(sha, rows, phrases, f'fusion-{key}')
+    scores = cached_matrix(sha, rows, f'fusion-{key}',
+                           lambda state, run: calibration.collect(sha, state, phrases, run))
     fusion.report(sha, matrix['images'], groups, text, images, scores)
+
+
+def multi_image_command(args):
+    sha, rows = resolve(args.ref), inputs()
+    key = digest(HERE / 'corpora/coco-500.json')[:12]
+    scores = cached_matrix(sha, rows, f'images-{key}', multi_image.collect)
+    queries = read(HERE / 'corpora/quality-500.json')['queries']
+    members = {q['category_id']: set(q['relevant']) for q in queries if q['kind'] == 'category'}
+    categories = {row['file_name']: set(row['category_ids']) for row in rows}
+    multi_image.report(sha, scores, members, categories)
 
 
 def add_compare_flags(parser):
@@ -408,6 +421,7 @@ def main():
     add_compare_flags(p)
     sub.add_parser('calibration').add_argument('ref')
     sub.add_parser('fusion').add_argument('ref')
+    sub.add_parser('multi-image').add_argument('ref')
     p = sub.add_parser('quality')
     p.add_argument('ref')
     p.add_argument('cand', nargs='?')
@@ -443,6 +457,8 @@ def main():
             calibration_command(args)
         elif args.action == 'fusion':
             fusion_command(args)
+        elif args.action == 'multi-image':
+            multi_image_command(args)
         elif args.action in ('aws-run', 'aws-script'):
             if args.action == 'aws-run':
                 aws.validate_compare_options(args.samples, args.scenarios)
