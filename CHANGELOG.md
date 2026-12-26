@@ -1,9 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
-- Repeat `--image` up to eight times to rank by mean similarity and filter by the best match.
-- Add `--contact-sheet PATH` to save up to 36 matches as a numbered PNG grid in result order.
+- Give `--image` up to eight times for "more like these", alone or with a text query. Results
+  are ranked by their mean cosine to the references and pass the image threshold when any
+  reference reaches it, so a single reference behaves as before. Every reference is excluded
+  from the results, and JSON adds the best cosine as `image_score`. There is no "unlike" image:
+  subtracting one did not help in the `bench.py multi-image` benchmark, which also chose these
+  rules.
+- Add `--contact-sheet PATH` to save up to 36 matches as a numbered PNG grid in result order,
+  so a person or agent can check matches visually by number. Nothing is written when no image
+  matches.
 
 ## 0.6.0
 

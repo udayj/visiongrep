@@ -1,6 +1,6 @@
 # visiongrep
 
-Search local images with a description, a reference image, or both. VisionGrep is a
+Search local images with a description, one or more reference images, or both. VisionGrep is a
 Rust CLI that runs CLIP inference locally and caches embeddings in SQLite for repeated searches.
 It recursively searches JPEG, PNG, WebP, BMP, GIF, TIFF, and supported camera RAW files without
 following symbolic links. On macOS it also searches HEIC and HEIF files (`.heic`, `.heif`, `.hif`).
@@ -26,6 +26,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/udayj/visiongrep/releas
 visiongrep "a dog on a beach" ./photos
 visiongrep --image ./reference.jpg ./photos
 visiongrep "at night" --image ./reference.jpg ./photos
+visiongrep "a dog on a beach" ./photos --contact-sheet ./sheet.png
 ```
 
 To build from a checkout instead, run `cargo build --release` and use
@@ -39,7 +40,7 @@ all reference images from results.
 
 The DataComp CLIP vision model uses dynamic INT8 quantization, with the final projection and first
 transformer block kept in FP32. The FP32 text model runs only on a query's tokens rather than a
-fixed 77. The vision model is about 119 MB (down from 352 MB); the text model and tokenizer add
+fixed 77. The vision model is about 119 MB; the text model and tokenizer add
 about 257 MB. Changing the vision model causes existing indexes to
 re-embed images once on their next use; changing the text model re-embeds cached queries.
 
@@ -63,6 +64,7 @@ visiongrep "sunset" ./photos --json
 visiongrep --image a.jpg --image b.jpg ./photos --json
 visiongrep "at night" --image ref.jpg ./photos --json
 visiongrep "sunset" ./photos --paths-only
+visiongrep "sunset" ./photos --top 12 --contact-sheet ./sheet.png
 visiongrep "sunset" ./photos --index-path ./photos.db
 visiongrep "sunset" ./photos --no-cache
 visiongrep --help
@@ -94,6 +96,10 @@ exclude all references.
 A term with zero MAD contributes zero. Text output and JSON report this sum as `score`. It is
 not a cosine and has no fixed range; in a small folder it can reach about 10.
 Combined JSON results include the best image and raw text cosines `image_score` and `text_score`.
+
+`--contact-sheet PATH` also saves the matches as a numbered PNG grid, with label N for the Nth
+result, so you can check them at a glance. It allows `--top` up to 36 and writes nothing when no
+image matches.
 
 Use `--null` for exact paths separated by NUL bytes, or `--quiet` to suppress progress.
 
@@ -132,7 +138,9 @@ search other folders while an indexing job is running.
 
 Output for agents:
 
-- `--json` prints an array of `{"path": ..., "score": ...}` objects, highest score first.
+- `--json` prints an array of `{"path": ..., "score": ...}` objects in ranking order. Searches
+  with several `--image` files or with text and `--image` add `image_score`, and the latter also
+  `text_score`.
 - `--contact-sheet PATH` writes a PNG regardless of extension. Label N marks the Nth result
   on stdout (JSON array index N−1). The maximum `--top` is 36. No file is written if nothing matches.
 - `--paths-only` prints one path per line; `-0` separates exact paths with NUL bytes.
@@ -224,6 +232,6 @@ for preparation instructions and [benchmarks](benchmarks/README.md) for performa
 
 Releases are built by [dist](https://opensource.axo.dev/cargo-dist/) from
 `dist-workspace.toml`. Bump the version in `Cargo.toml`, update `CHANGELOG.md`, merge to `main`,
-then push a matching tag such as `v0.6.0`. The release workflow builds the three target archives,
+then push a matching tag such as `v0.6.1`. The release workflow builds the three target archives,
 the shell installer and checksums, and publishes them as a GitHub release. Run `dist generate`
 after changing the dist configuration or upgrading dist. The crate is not published to crates.io.
