@@ -41,7 +41,7 @@ pub(crate) fn search(
         target,
         query,
         top: request.top(),
-        threshold: request.threshold(),
+        thresholds: request.thresholds(),
         reindex: request.is_reindex(),
         timing: timing.is_enabled(),
     };
@@ -67,6 +67,7 @@ pub(crate) fn search(
     let to_result = |item: ResultItem| SearchResult {
         path: root.display_path().join(OsString::from_vec(item.path)),
         score: item.score,
+        terms: item.terms,
     };
     let ranking = if results.is_empty() {
         Ranking::NoMatch {
@@ -274,7 +275,7 @@ mod tests {
             Query::Image(query.clone()),
             directory.path().to_owned(),
             std::num::NonZeroUsize::MIN,
-            crate::ranking::DEFAULT_IMAGE_THRESHOLD,
+            crate::ranking::Thresholds::default(),
             CacheMode::Use,
             None,
             ArtifactVerification::Fast,

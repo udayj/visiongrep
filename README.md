@@ -1,6 +1,6 @@
 # visiongrep
 
-Search local images with a natural language description or a reference image. VisionGrep is a
+Search local images with a description, a reference image, or both. VisionGrep is a
 Rust CLI that runs CLIP inference locally and caches embeddings in SQLite for repeated searches.
 It recursively searches JPEG, PNG, WebP, BMP, GIF, TIFF, and supported camera RAW files without
 following symbolic links. On macOS it also searches HEIC and HEIF files (`.heic`, `.heif`, `.hif`).
@@ -59,6 +59,7 @@ Removing `models/optimized/` causes the graphs to be rebuilt on subsequent use.
 ```sh
 visiongrep "sunset" ./photos --top 10 --threshold 0.3
 visiongrep "sunset" ./photos --json
+visiongrep "at night" --image ref.jpg ./photos --json
 visiongrep "sunset" ./photos --paths-only
 visiongrep "sunset" ./photos --index-path ./photos.db
 visiongrep "sunset" ./photos --no-cache
@@ -73,6 +74,16 @@ available, even with `--quiet`.
 ```text
 no image reached the threshold 0.6; closest: 0.552 ./photos/IMG_1.jpg
 ```
+
+For “like this, but at night”, use `visiongrep "at night" --image ref.jpg ./photos`.
+A result must meet **both** cosine thresholds. An explicit `--threshold` sets both to the
+same value. Use `--threshold -1` to return the top candidates regardless of score.
+
+Combined searches rank by the sum of two robust z-scores. Each term uses
+`(cosine - median) / (1.4826 × MAD)`, where MAD is the median absolute deviation.
+Both statistics include all candidates before filtering and exclude the reference image.
+A term with zero MAD contributes zero. Text output and JSON report this sum as `score`.
+Only combined JSON results also include the raw cosines `image_score` and `text_score`.
 
 Use `--null` for exact paths separated by NUL bytes, or `--quiet` to suppress progress.
 
@@ -116,7 +127,10 @@ Output for agents:
 - Exit code `1` means no image met the threshold (default `0.25` for text, `0.60` for images).
   JSON stays `[]`. Check stderr for the closest score and path, even with `--quiet`. There is
   no closest image if the folder is empty or contains only the query image.
-- Use `--threshold -1` to get the top candidates regardless of score.
+- For `visiongrep "at night" --image ref.jpg DIR --json`, both raw cosines (`image_score`
+  and `text_score`) must meet their thresholds. The ranking `score` is their robust z-score sum.
+  An explicit `--threshold` applies to both terms. Use `--threshold -1` to get the top candidates
+  regardless of score.
 - Progress, warnings and errors go to stderr only; `--quiet` suppresses progress.
 
 Requests using the same index wait for one another, including during `--reindex`. A message
@@ -126,13 +140,17 @@ A snippet to adapt for `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
 To find images by content, use `visiongrep "<description>" <dir> --json --top 10`, or
-`visiongrep --image <file> <dir> --json` for similar images. Exit code 1 means no image matched.
+`visiongrep --image <file> <dir> --json` for similar images.
+For “like this, but …”, use `visiongrep "<what to change>" --image <file> <dir> --json`.
+Combine text ideas into one phrase instead of running separate queries.
+Exit code 1 means no image matched.
 Check stderr for the closest score and path. For text, retry with a different description
 or `--threshold 0.2` before concluding nothing matches.
 If that retry returns only unrelated images, the image is not in the folder. Say so; do not open
 or scan images one by one to double-check.
-Scores are raw cosine similarities. Good text matches often score around 0.25–0.35.
-Similar images typically score about 0.6 or higher.
+Single-term scores are raw cosine similarities. Good text matches often score around 0.25–0.35.
+Similar images typically score about 0.6 or higher. For combined searches, read the raw
+cosines in image_score and text_score. Use score only for ranking.
 Never pass `--reindex`.
 ```
 

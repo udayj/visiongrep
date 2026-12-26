@@ -10,8 +10,27 @@ use crate::embedding::{NormalizedEmbedding, dot_product};
 use crate::index::{IndexSnapshot, SearchRoot};
 use crate::timing::{Phase, TimingRecorder};
 
-pub(crate) const DEFAULT_TEXT_THRESHOLD: SimilarityThreshold = SimilarityThreshold(0.25);
-pub(crate) const DEFAULT_IMAGE_THRESHOLD: SimilarityThreshold = SimilarityThreshold(0.60);
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Thresholds {
+    pub(crate) text: SimilarityThreshold,
+    pub(crate) image: SimilarityThreshold,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            text: SimilarityThreshold(0.25),
+            image: SimilarityThreshold(0.60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TermScores {
+    pub(crate) image_score: f32,
+    pub(crate) text_score: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
@@ -67,6 +86,8 @@ impl fmt::Display for SimilarityThreshold {
 pub(crate) struct SearchResult {
     pub(crate) score: f32,
     pub(crate) path: PathBuf,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) terms: Option<TermScores>,
 }
 
 #[derive(Debug)]
@@ -91,7 +112,8 @@ pub(crate) struct Ranker<'a> {
 }
 
 #[derive(Debug)]
-struct Score(f32);
+// Raw term scores are output metadata and never break ties.
+struct Score(f32, Option<TermScores>);
 
 impl PartialEq for Score {
     fn eq(&self, other: &Self) -> bool {
@@ -137,20 +159,80 @@ impl<'a> Ranker<'a> {
         excluded_row: Option<usize>,
         timing: &mut TimingRecorder,
     ) -> Ranking {
+        let rows = (0..images.len()).filter(|&row| Some(row) != excluded_row);
+        self.select(
+            root,
+            images,
+            rows.map(|row| (row, images.embedding(row))),
+            timing,
+            Phase::SimilarityScoring,
+            |candidate| {
+                let score = dot_product(self.query_embedding.as_array(), candidate);
+                (Score(score, None), score >= self.threshold.get())
+            },
+        )
+    }
+
+    /// The ranker's embedding and threshold are the image term.
+    pub(crate) fn rank_with_text(
+        &self,
+        text: &NormalizedEmbedding,
+        text_threshold: SimilarityThreshold,
+        root: &SearchRoot,
+        images: &IndexSnapshot,
+        excluded_row: Option<usize>,
+        timing: &mut TimingRecorder,
+    ) -> Ranking {
+        let started = timing.start();
+        let rows = (0..images.len()).filter(|&row| Some(row) != excluded_row);
+        let mut scores = Vec::with_capacity(images.len());
+        for row in rows.clone() {
+            let candidate = images.embedding(row);
+            scores.push(TermScores {
+                image_score: dot_product(self.query_embedding.as_array(), candidate),
+                text_score: dot_product(text.as_array(), candidate),
+            });
+        }
+        // Rejected candidates still define the distribution of each term.
+        let image_scale = RobustScale::new(scores.iter().map(|s| s.image_score).collect());
+        let text_scale = RobustScale::new(scores.iter().map(|s| s.text_score).collect());
+        timing.record(Phase::SimilarityScoring, started);
+
+        let evaluate = |terms: TermScores| {
+            let accepted = terms.image_score >= self.threshold.get()
+                && terms.text_score >= text_threshold.get();
+            let score = image_scale.z(terms.image_score) + text_scale.z(terms.text_score);
+            (Score(score, Some(terms)), accepted)
+        };
+        self.select(
+            root,
+            images,
+            rows.zip(scores),
+            timing,
+            Phase::TopKSelection,
+            evaluate,
+        )
+    }
+
+    fn select<T>(
+        &self,
+        root: &SearchRoot,
+        images: &IndexSnapshot,
+        rows: impl Iterator<Item = (usize, T)>,
+        timing: &mut TimingRecorder,
+        evaluation_phase: Phase,
+        mut evaluate: impl FnMut(T) -> (Score, bool),
+    ) -> Ranking {
         let top = self.top.get();
-        let threshold = self.threshold.get();
         let mut heap = BinaryHeap::with_capacity(top.min(images.len()));
         let mut closest = None;
-        for row in 0..images.len() {
-            if Some(row) == excluded_row {
-                continue;
-            }
-            let scoring_started = timing.start();
-            let score = dot_product(self.query_embedding.as_array(), images.embedding(row));
-            timing.record(Phase::SimilarityScoring, scoring_started);
+        for (row, input) in rows {
+            let evaluation_started = timing.start();
+            let (score, accepted) = evaluate(input);
+            timing.record(evaluation_phase, evaluation_started);
             // The smallest pair is the best candidate, including path ties.
-            let candidate = (Reverse(Score(score)), images.relative_path(row));
-            if score < threshold {
+            let candidate = (Reverse(score), images.relative_path(row));
+            if !accepted {
                 if heap.is_empty() && closest.as_ref().is_none_or(|best| candidate < *best) {
                     closest = Some(candidate);
                 }
@@ -169,8 +251,9 @@ impl<'a> Ranker<'a> {
         }
 
         let selection_started = timing.start();
-        let to_result = |(Reverse(Score(score)), relative_path)| SearchResult {
+        let to_result = |(Reverse(Score(score, terms)), relative_path)| SearchResult {
             score,
+            terms,
             path: root.display_image_path(relative_path),
         };
         let ranking = if heap.is_empty() {
@@ -185,6 +268,46 @@ impl<'a> Ranker<'a> {
         timing.record(Phase::TopKSelection, selection_started);
         ranking
     }
+}
+
+struct RobustScale {
+    median: f32,
+    scale: f32,
+}
+
+impl RobustScale {
+    fn new(mut scores: Vec<f32>) -> Self {
+        let center = median(&mut scores);
+        for score in &mut scores {
+            *score = (*score - center).abs();
+        }
+        Self {
+            median: center,
+            scale: 1.4826 * median(&mut scores),
+        }
+    }
+
+    fn z(&self, score: f32) -> f32 {
+        if self.scale == 0.0 {
+            0.0
+        } else {
+            (score - self.median) / self.scale
+        }
+    }
+}
+
+fn median(values: &mut [f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let len = values.len();
+    let (lower, middle, _) = values.select_nth_unstable_by(len / 2, f32::total_cmp);
+    if len.is_multiple_of(2)
+        && let Some(left) = lower.iter().max_by(|a, b| a.total_cmp(b))
+    {
+        return left.midpoint(*middle);
+    }
+    *middle
 }
 
 #[cfg(test)]
@@ -355,6 +478,133 @@ mod tests {
         assert!(matches!(rejected, Ranking::NoMatch { closest: Some(_) }));
     }
 
+    fn combined(candidates: &[(&str, f32, f32)], thresholds: Thresholds, limit: usize) -> Ranking {
+        let images = IndexSnapshot::from_test_images(
+            candidates
+                .iter()
+                .map(|&(name, image, text)| {
+                    let mut values = vec![0.0; EMBEDDING_DIM];
+                    values[0] = image;
+                    values[1] = text;
+                    values[2] = (1.0 - image * image - text * text).sqrt();
+                    (
+                        name.into(),
+                        NormalizedEmbedding::from_model_output(values).unwrap(),
+                    )
+                })
+                .collect(),
+        );
+        let root = SearchRoot::resolve(Path::new(".")).unwrap();
+        let mut timing = TimingRecorder::new(true, crate::model::timing_metadata());
+        let image = embedding(1.0, 0.0);
+        let ranking = Ranker::new(&image, top(limit), thresholds.image).rank_with_text(
+            &embedding(0.0, 1.0),
+            thresholds.text,
+            &root,
+            &images,
+            images.find(Path::new("query.jpg")),
+            &mut timing,
+        );
+        assert_eq!(timing.phase_invocations(Phase::SimilarityScoring), 1);
+        ranking
+    }
+
+    #[test]
+    fn combined_filters_each_cosine_and_ranks_against_all_non_query_rows() {
+        let candidates = [
+            ("a.jpg", 0.90, 0.26),
+            ("b.jpg", 0.65, 0.40),
+            ("c.jpg", 0.45, 0.27),
+            ("d.jpg", 0.30, 0.25),
+            ("e.jpg", 0.70, 0.24),
+            ("query.jpg", 1.0, 0.0),
+        ];
+        let ranking = combined(&candidates, Thresholds::default(), 5);
+        let results = ranking.matches();
+        assert_eq!(results.len(), 2);
+        // The raw sum favors a.jpg. The text MAD is only 0.01, so b.jpg wins.
+        assert_eq!(results[0].path, Path::new("./b.jpg"));
+        assert_eq!(results[1].path, Path::new("./a.jpg"));
+        assert!((results[0].score - 14.0 / 1.4826).abs() < 0.0001);
+        assert!((results[1].score - 1.25 / 1.4826).abs() < 0.0001);
+        let terms = results[0].terms.unwrap();
+        assert!((terms.image_score - 0.65).abs() < 1e-6);
+        assert!((terms.text_score - 0.40).abs() < 1e-6);
+
+        let strict = Thresholds {
+            image: threshold(1.0),
+            text: threshold(1.0),
+        };
+        let Ranking::NoMatch {
+            closest: Some(closest),
+        } = combined(&candidates, strict, 1)
+        else {
+            panic!("expected a closest candidate");
+        };
+        assert_eq!(closest.path, results[0].path);
+        assert_eq!(closest.score, results[0].score);
+    }
+
+    #[test]
+    fn combined_zero_mad_ignores_outliers_and_breaks_ties_by_path() {
+        let all = Thresholds {
+            image: threshold(-1.0),
+            text: threshold(-1.0),
+        };
+        let ranking = combined(
+            &[
+                ("a.jpg", 0.65, 0.3),
+                ("a/x.jpg", 0.65, 0.3),
+                ("outlier.jpg", 0.8, 0.5),
+                ("query.jpg", 1.0, 0.0),
+            ],
+            all,
+            1,
+        );
+        let results = ranking.matches();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].path, Path::new("./a/x.jpg"));
+        assert_eq!(results[0].score, 0.0);
+    }
+
+    #[test]
+    fn combined_empty_and_query_only_have_no_closest() {
+        for candidates in [&[][..], &[("query.jpg", 1.0, 0.0)]] {
+            assert!(matches!(
+                combined(candidates, Thresholds::default(), 1),
+                Ranking::NoMatch { closest: None }
+            ));
+        }
+    }
+
+    #[test]
+    fn even_sample_averages_middle_values_for_center_and_mad() {
+        let scale = RobustScale::new(vec![0.8, 0.1, 0.4, 0.2]);
+        assert!((scale.median - 0.3).abs() < 1e-6);
+        assert!((scale.scale - 0.15 * 1.4826).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_combined_json_has_raw_term_scores() {
+        let mut result = SearchResult {
+            path: "a.jpg".into(),
+            score: 0.5,
+            terms: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::json!({"path":"a.jpg", "score":0.5})
+        );
+        result.terms = Some(TermScores {
+            image_score: 0.75,
+            text_score: 0.25,
+        });
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({"path":"a.jpg", "score":0.5, "image_score":0.75, "text_score":0.25})
+        );
+    }
+
     fn rank_full_sort(
         root: &SearchRoot,
         query: &NormalizedEmbedding,
@@ -367,6 +617,7 @@ mod tests {
                 let score = dot_product(query.as_array(), images.embedding(row));
                 (score >= threshold).then(|| SearchResult {
                     score,
+                    terms: None,
                     path: root.display_image_path(images.relative_path(row)),
                 })
             })
@@ -423,7 +674,7 @@ mod tests {
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
         for corpus_size in [10_000, 100_000] {
             let images = synthetic_images(corpus_size);
-            for threshold in [DEFAULT_TEXT_THRESHOLD.get(), -1.0] {
+            for threshold in [Thresholds::default().text.get(), -1.0] {
                 for top in [5, 10, 100] {
                     let expected = rank_full_sort(&root, &query, &images, top, threshold);
                     let ranker = Ranker::new(

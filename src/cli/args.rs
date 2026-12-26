@@ -7,7 +7,7 @@ use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use super::terminal::OutputFormat;
 use crate::application::{CacheMode, Query, SearchRequest};
 use crate::model::ArtifactVerification;
-use crate::ranking::SimilarityThreshold;
+use crate::ranking::{SimilarityThreshold, Thresholds};
 use crate::timing::TimingDestination;
 
 #[derive(Debug, Parser)]
@@ -15,7 +15,6 @@ use crate::timing::TimingDestination;
     version,
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true,
-    allow_missing_positional = true,
     about = "Rust-native visual grep for local folders, scripts, and AI agents"
 )]
 pub(crate) struct Cli {
@@ -29,17 +28,26 @@ pub(crate) struct Cli {
     )]
     pub(crate) no_server: bool,
 
-    #[arg(value_parser = parse_query, required_unless_present = "image", conflicts_with = "image", help = "Natural language description of what to find")]
-    query: Option<String>,
+    // With --image alone the first positional is a native path. Clap's
+    // allow_missing_positional would skip text followed by an option.
+    #[arg(
+        required = true,
+        value_name = "QUERY_OR_PATH",
+        help = "Text to find, or the search directory for image-only queries"
+    )]
+    query_or_path: Option<OsString>,
 
     #[arg(
         long,
         value_name = "FILE",
-        help = "Find images similar to FILE, excluding FILE itself"
+        help = "Find images similar to FILE, excluding FILE itself. Add a text query to require both matches"
     )]
     image: Option<PathBuf>,
 
-    #[arg(required = true, help = "Directory to search recursively")]
+    #[arg(
+        required_unless_present = "image",
+        help = "Directory to search recursively"
+    )]
     path: Option<PathBuf>,
 
     #[arg(
@@ -54,7 +62,7 @@ pub(crate) struct Cli {
         short = 't',
         long = "threshold",
         allow_negative_numbers = true,
-        help = "Minimum raw CLIP cosine similarity from -1.0 to 1.0 (default: 0.25 for text, 0.60 for --image)"
+        help = "Minimum raw CLIP cosine similarity from -1.0 to 1.0 (default: 0.25 for text, 0.60 for --image). Sets both thresholds for combined searches. Use -1 to accept all scores"
     )]
     threshold: Option<SimilarityThreshold>,
 
@@ -184,27 +192,24 @@ impl Cli {
     }
 
     pub(crate) fn into_command(self) -> Result<Command, clap::Error> {
-        let path = self.path.ok_or_else(|| {
-            Self::command().error(
-                ErrorKind::MissingRequiredArgument,
-                "provide a search directory",
-            )
-        })?;
-        let query = match (self.query, self.image) {
-            (Some(text), None) => Query::Text(text),
-            (None, Some(path)) => Query::Image(path),
-            (None, None) => {
-                return Err(Self::command().error(
-                    ErrorKind::MissingRequiredArgument,
-                    "provide a text query or --image FILE",
-                ));
+        let first = self.query_or_path.ok_or_else(missing_path)?;
+        let (query, path) = match (self.path, self.image) {
+            (Some(path), None) => (Query::Text(parse_query(first)?), path),
+            (Some(path), Some(image)) => (
+                Query::TextAndImage {
+                    text: parse_query(first)?,
+                    image,
+                },
+                path,
+            ),
+            (None, Some(image)) => {
+                let path = PathBuf::from(first);
+                if !path.exists() {
+                    return Err(missing_path());
+                }
+                (Query::Image(image), path)
             }
-            (Some(_), Some(_)) => {
-                return Err(Self::command().error(
-                    ErrorKind::ArgumentConflict,
-                    "a text query cannot be combined with --image",
-                ));
-            }
+            (None, None) => return Err(missing_path()),
         };
         let cache_mode = if self.no_cache {
             CacheMode::Disabled
@@ -223,13 +228,19 @@ impl Cli {
             OutputFormat::Text
         };
 
-        let threshold = self.threshold.unwrap_or_else(|| query.default_threshold());
+        let thresholds = match self.threshold {
+            Some(value) => Thresholds {
+                text: value,
+                image: value,
+            },
+            None => Thresholds::default(),
+        };
         Ok(Command {
             request: SearchRequest::new(
                 query,
                 path,
                 self.top,
-                threshold,
+                thresholds,
                 cache_mode,
                 self.index_path,
                 if self.verify_models {
@@ -247,12 +258,24 @@ impl Cli {
     }
 }
 
-fn parse_query(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
-        Err("query must contain non-whitespace characters".to_owned())
-    } else {
-        Ok(value.to_owned())
+fn missing_path() -> clap::Error {
+    Cli::command().error(
+        ErrorKind::MissingRequiredArgument,
+        "provide a search directory; with --image, put a text query before the directory",
+    )
+}
+
+fn parse_query(value: OsString) -> Result<String, clap::Error> {
+    let text = value.into_string().map_err(|_| {
+        Cli::command().error(ErrorKind::InvalidUtf8, "text query must be valid UTF-8")
+    })?;
+    if text.trim().is_empty() {
+        return Err(Cli::command().error(
+            ErrorKind::ValueValidation,
+            "query must contain non-whitespace characters",
+        ));
     }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -309,10 +332,10 @@ mod tests {
     #[test]
     fn subcommand_name_can_still_be_a_literal_query() {
         let cli = Cli::try_parse_from(["visiongrep", "--top", "5", "server", "photos"]).unwrap();
-        assert_eq!(cli.query.as_deref(), Some("server"));
+        assert_eq!(cli.query_or_path, Some("server".into()));
         assert!(cli.subcommand.is_none());
         let cli = Cli::try_parse_from(["visiongrep", "--top", "5", "index", "photos"]).unwrap();
-        assert_eq!(cli.query.as_deref(), Some("index"));
+        assert_eq!(cli.query_or_path, Some("index".into()));
         assert!(cli.subcommand.is_none());
     }
 
@@ -336,36 +359,56 @@ mod tests {
     }
 
     #[test]
-    fn image_query_accepts_options_before_or_after_the_search_path() {
+    fn missing_image_search_directory_suggests_combined_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("drum");
+        let args = [
+            "visiongrep".as_ref(),
+            missing.as_os_str(),
+            "--image".as_ref(),
+            "ref.jpg".as_ref(),
+        ];
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Err(error) = cli.into_command() else {
+            panic!("expected a missing directory error")
+        };
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains(
+            "provide a search directory; with --image, put a text query before the directory"
+        ));
+    }
+
+    #[test]
+    fn image_query_accepts_options_before_or_after_an_existing_directory() {
         for args in [
-            vec!["visiongrep", "--image", "reference.png", "photos"],
-            vec!["visiongrep", "photos", "--image", "reference.png"],
-            vec!["visiongrep", "--image", "reference.png", "--", "photos"],
+            vec!["visiongrep", "--image", "reference.png", "."],
+            vec!["visiongrep", ".", "--image", "reference.png"],
+            vec!["visiongrep", "--image", "reference.png", "--", "."],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
-            assert_eq!(cli.path, Some(PathBuf::from("photos")));
-            assert_eq!(cli.image, Some(PathBuf::from("reference.png")));
-            assert!(cli.query.is_none());
-            assert!(cli.into_command().is_ok());
+            let command = cli.into_command().unwrap();
+            assert_eq!(command.request.path(), std::path::Path::new("."));
+            assert_eq!(
+                command.request.query(),
+                &Query::Image("reference.png".into())
+            );
         }
     }
 
     #[test]
     fn text_query_keeps_its_original_positional_arguments() {
         let cli = Cli::try_parse_from(["visiongrep", "red bicycle", "photos"]).unwrap();
-        assert_eq!(cli.query.as_deref(), Some("red bicycle"));
+        assert_eq!(cli.query_or_path, Some("red bicycle".into()));
         assert_eq!(cli.path, Some(PathBuf::from("photos")));
         assert!(cli.image.is_none());
     }
 
     #[test]
-    fn exactly_one_query_and_a_search_path_are_required() {
+    fn a_query_and_search_path_are_required() {
         for args in [
             vec!["visiongrep"],
             vec!["visiongrep", "photos"],
             vec!["visiongrep", "--image", "reference.png"],
-            vec!["visiongrep", "robot", "photos", "--image", "reference.png"],
-            vec!["visiongrep", "--image", "reference.png", "robot", "photos"],
             vec![
                 "visiongrep",
                 "--image",
@@ -397,20 +440,40 @@ mod tests {
     }
 
     #[test]
-    fn threshold_defaults_depend_on_query_and_allow_overrides() {
-        for (args, default) in [
-            (&["visiongrep", "robot", "photos"][..], 0.25),
-            (&["visiongrep", "--image", "robot.png", "photos"][..], 0.60),
+    fn combined_query_accepts_image_before_or_after_text() {
+        for args in [
+            ["visiongrep", "robot", "--image", "ref.png", "photos"],
+            ["visiongrep", "--image", "ref.png", "robot", "photos"],
+            ["visiongrep", "robot", "photos", "--image", "ref.png"],
         ] {
             let command = Cli::try_parse_from(args).unwrap().into_command().unwrap();
-            assert_eq!(command.request.threshold().get(), default);
+            assert_eq!(
+                command.request.query(),
+                &Query::TextAndImage {
+                    text: "robot".into(),
+                    image: "ref.png".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn thresholds_resolve_once_for_all_query_forms() {
+        for args in [
+            &["visiongrep", "robot", "photos"][..],
+            &["visiongrep", "--image", "robot.png", "."],
+            &["visiongrep", "robot", "--image", "robot.png", "photos"],
+        ] {
+            let command = Cli::try_parse_from(args).unwrap().into_command().unwrap();
+            let defaults = command.request.thresholds();
+            assert_eq!(defaults.text.get(), 0.25);
+            assert_eq!(defaults.image.get(), 0.60);
             for value in ["0.4", "-1"] {
                 let cli = Cli::try_parse_from(args.iter().copied().chain(["--threshold", value]))
                     .unwrap();
-                assert_eq!(
-                    cli.into_command().unwrap().request.threshold().get(),
-                    value.parse::<f32>().unwrap()
-                );
+                let thresholds = cli.into_command().unwrap().request.thresholds();
+                assert_eq!(thresholds.text.get(), value.parse::<f32>().unwrap());
+                assert_eq!(thresholds.image, thresholds.text);
             }
         }
     }
@@ -435,7 +498,12 @@ mod tests {
 
     #[test]
     fn blank_query_is_rejected() {
-        assert!(Cli::try_parse_from(["visiongrep", "   ", "photos"]).is_err());
+        assert!(
+            Cli::try_parse_from(["visiongrep", "   ", "photos"])
+                .unwrap()
+                .into_command()
+                .is_err()
+        );
     }
 
     #[test]
