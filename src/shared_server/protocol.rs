@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::application::{ResolvedQuery, SearchEvent};
+use crate::application::{References, ResolvedQuery, SearchEvent};
 use crate::error::VisionGrepError;
 use crate::index::{IndexLocation, IngestEvent, SearchRoot};
 use crate::model::ArtifactEvent;
@@ -64,8 +64,25 @@ pub(super) fn absolute_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Query {
     Text(String),
-    Image(Vec<u8>),
-    TextAndImage { text: String, image: Vec<u8> },
+    Image(References),
+    TextAndImage { text: String, image: References },
+}
+
+impl Serialize for References {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.paths().iter().map(|path| path.as_os_str().as_bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for References {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let paths = Vec::<Vec<u8>>::deserialize(deserializer)?
+            .into_iter()
+            .map(absolute_path)
+            .collect::<io::Result<_>>()
+            .map_err(serde::de::Error::custom)?;
+        Self::new(paths).map_err(serde::de::Error::custom)
+    }
 }
 
 impl From<ResolvedQuery<'_>> for Query {
@@ -73,10 +90,10 @@ impl From<ResolvedQuery<'_>> for Query {
         match query {
             ResolvedQuery::TextAndImage { text, image } => Self::TextAndImage {
                 text: text.to_owned(),
-                image: image.into_os_string().into_vec(),
+                image,
             },
             ResolvedQuery::Text(text) => Self::Text(text.to_owned()),
-            ResolvedQuery::Image(path) => Self::Image(path.into_os_string().into_vec()),
+            ResolvedQuery::Image(path) => Self::Image(path),
         }
     }
 }
@@ -171,7 +188,7 @@ mod tests {
         let valid = json!({
             "Search": {
                 "target": {"root": [47], "index": [47, 255]},
-                "query": {"TextAndImage": {"text":"night", "image":[47, 255]}},
+                "query": {"TextAndImage": {"text":"night", "image":[[47, 255],[47, 97]]}},
                 "top": 5,
                 "thresholds": {"text": -1.0, "image":0.5},
                 "reindex": false,
@@ -183,6 +200,8 @@ mod tests {
 
         for (field, value) in [
             ("top", json!(0)),
+            ("query", json!({"Image": []})),
+            ("query", json!({"Image": vec![vec![47]; 9]})),
             ("thresholds", json!({"text":0.25,"image":1.01})),
             ("thresholds", json!({"text":-1.01,"image":0.5})),
             ("timing", json!("yes")),
@@ -208,7 +227,7 @@ mod tests {
                 score: 0.5,
                 terms: Some(TermScores {
                     image_score: 0.75,
-                    text_score: 0.25,
+                    text_score: Some(0.25),
                 }),
             }],
             closest: None,
@@ -273,7 +292,10 @@ mod tests {
     #[test]
     fn resolved_image_query_keeps_native_path_bytes() {
         let path = b"/tmp/\xff.png".to_vec();
-        let query = ResolvedQuery::Image(PathBuf::from(OsString::from_vec(path.clone())));
-        assert!(matches!(Query::from(query), Query::Image(bytes) if bytes == path));
+        let query = ResolvedQuery::Image(PathBuf::from(OsString::from_vec(path.clone())).into());
+        assert_eq!(
+            serde_json::to_value(Query::from(query)).unwrap(),
+            json!({"Image":[path]})
+        );
     }
 }

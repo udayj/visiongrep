@@ -272,7 +272,7 @@ mod tests {
         let query = directory.path().join("not-a-file");
         std::fs::create_dir(&query).unwrap();
         let request = SearchRequest::new(
-            Query::Image(query.clone()),
+            Query::Image(query.clone().into()),
             directory.path().to_owned(),
             std::num::NonZeroUsize::MIN,
             crate::ranking::Thresholds::default(),

@@ -6,23 +6,71 @@ use crate::index::{ImageIndex, IndexSnapshot, SearchRoot};
 use crate::model::{ArtifactEvent, Models};
 use crate::timing::{CacheState, Phase, TimingRecorder};
 
+const MAX_REFERENCES: usize = 8;
+
+#[derive(Debug, thiserror::Error)]
+#[error("--image must be given between 1 and {MAX_REFERENCES} times")]
+pub(crate) struct InvalidReferenceCount;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct References(Vec<PathBuf>);
+
+impl References {
+    pub(crate) fn new(paths: Vec<PathBuf>) -> Result<Self, InvalidReferenceCount> {
+        if !(1..=MAX_REFERENCES).contains(&paths.len()) {
+            return Err(InvalidReferenceCount);
+        }
+        let mut unique = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !unique
+                .iter()
+                .any(|p: &PathBuf| p.as_os_str() == path.as_os_str())
+            {
+                unique.push(path);
+            }
+        }
+        Ok(Self(unique))
+    }
+
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    fn resolve(&self) -> Result<Self, VisionGrepError> {
+        let mut paths = Vec::with_capacity(self.0.len());
+        for path in &self.0 {
+            let canonical = resolve_image(path)?;
+            if !paths.contains(&canonical) {
+                paths.push(canonical);
+            }
+        }
+        Ok(Self(paths))
+    }
+}
+
+impl From<PathBuf> for References {
+    fn from(path: PathBuf) -> Self {
+        Self(vec![path])
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Query {
     Text(String),
-    Image(PathBuf),
-    TextAndImage { text: String, image: PathBuf },
+    Image(References),
+    TextAndImage { text: String, image: References },
 }
 
-/// A query whose image path is canonical and names a readable regular file.
+/// A query whose image paths are canonical and name readable regular files.
 pub(crate) enum ResolvedQuery<'a> {
     Text(&'a str),
-    Image(PathBuf),
-    TextAndImage { text: &'a str, image: PathBuf },
+    Image(References),
+    TextAndImage { text: &'a str, image: References },
 }
 
 pub(super) struct ImageQuery {
-    pub(super) embedding: NormalizedEmbedding,
-    pub(super) excluded_row: Option<usize>,
+    pub(super) embeddings: Vec<NormalizedEmbedding>,
+    pub(super) excluded_rows: Vec<usize>,
 }
 
 pub(super) struct TextQuery<'a> {
@@ -43,10 +91,10 @@ impl Query {
     pub(crate) fn resolve(&self) -> Result<ResolvedQuery<'_>, VisionGrepError> {
         match self {
             Self::Text(text) => Ok(ResolvedQuery::Text(text)),
-            Self::Image(path) => Ok(ResolvedQuery::Image(resolve_image(path)?)),
+            Self::Image(path) => Ok(ResolvedQuery::Image(path.resolve()?)),
             Self::TextAndImage { text, image } => Ok(ResolvedQuery::TextAndImage {
                 text,
-                image: resolve_image(image)?,
+                image: image.resolve()?,
             }),
         }
     }
@@ -70,7 +118,7 @@ fn resolve_image(path: &Path) -> Result<PathBuf, VisionGrepError> {
 }
 
 impl<'a> ResolvedQuery<'a> {
-    /// Obtains a query embedding and identifies the query image to exclude from ranking.
+    /// Obtains query embeddings and identifies the images to exclude from ranking.
     ///
     /// Candidates must reflect the current corpus. The optional index caches text queries only;
     /// image queries reuse a candidate embedding or remain transient. An empty corpus still
@@ -99,7 +147,7 @@ impl<'a> ResolvedQuery<'a> {
                 else {
                     return Ok(None);
                 };
-                if images.len() == 1 && image.excluded_row.is_some() {
+                if images.len() == image.excluded_rows.len() {
                     return Ok(None);
                 }
                 (text, Some(image))
@@ -118,7 +166,7 @@ impl<'a> ResolvedQuery<'a> {
 }
 
 fn prepare_image_query(
-    path: &Path,
+    references: &References,
     root: &SearchRoot,
     images: &IndexSnapshot,
     index: Option<&ImageIndex>,
@@ -127,34 +175,36 @@ fn prepare_image_query(
     timing: &mut TimingRecorder,
 ) -> Result<Option<ImageQuery>, VisionGrepError> {
     timing.set_query_cache_state(CacheState::NotApplicable);
-    // Discovery does not follow symlinks. The canonical query path can also match
-    // when supplied through a symlink or a differently spelled search root.
-    let excluded_row = path
-        .strip_prefix(root.filesystem_path())
-        .ok()
-        .and_then(|relative_path| images.find(relative_path));
-    let embedding = match excluded_row {
-        Some(row) => {
-            if index.is_some() {
-                timing.set_query_cache_state(CacheState::Hit);
-            }
-            images.copy_embedding(row)
+    let mut embeddings = Vec::with_capacity(references.paths().len());
+    let mut excluded_rows = Vec::new();
+    for path in references.paths() {
+        let row = path
+            .strip_prefix(root.filesystem_path())
+            .ok()
+            .and_then(|relative| images.find(relative));
+        if let Some(row) = row {
+            excluded_rows.push(row);
+            embeddings.push(images.copy_embedding(row));
+            continue;
         }
-        None => {
-            // A corrupt query is an error even when there are no candidates to rank.
-            let prepared = prepare_image(path, timing.is_enabled())?;
-            if images.is_empty() {
-                return Ok(None);
-            }
-            // Only discovered corpus images belong in the persistent image index.
-            models.with_vision(on_event, timing, |session, timing| {
+
+        // Validate every reference even when there are no candidates to rank.
+        let prepared = prepare_image(path, timing.is_enabled())?;
+        if !images.is_empty() {
+            embeddings.push(models.with_vision(on_event, timing, |session, timing| {
                 embed_prepared_image(prepared, session, timing)
-            })?
+            })?);
         }
-    };
+    }
+    if images.is_empty() {
+        return Ok(None);
+    }
+    if index.is_some() && excluded_rows.len() == embeddings.len() {
+        timing.set_query_cache_state(CacheState::Hit);
+    }
     Ok(Some(ImageQuery {
-        embedding,
-        excluded_row,
+        embeddings,
+        excluded_rows,
     }))
 }
 
@@ -287,7 +337,7 @@ mod tests {
         ]);
         let models = Models::new(ArtifactVerification::Fast);
         let mut timing = TimingRecorder::disabled(crate::model::timing_metadata());
-        let prepared = ResolvedQuery::Image(query)
+        let prepared = ResolvedQuery::Image(query.into())
             .prepare(
                 &root,
                 &images,
@@ -302,9 +352,9 @@ mod tests {
         let PreparedQuery::Image(prepared) = prepared else {
             panic!("expected image query")
         };
-        let excluded_row = prepared.excluded_row.unwrap();
+        let excluded_row = prepared.excluded_rows[0];
         assert_eq!(images.relative_path(excluded_row), query_name);
-        assert_eq!(prepared.embedding, embedding());
+        assert_eq!(prepared.embeddings, [embedding()]);
         assert!(!directory.path().join(".visiongrep.db").exists());
     }
 
@@ -316,18 +366,18 @@ mod tests {
         fs::write(&image, []).unwrap();
         std::os::unix::fs::symlink(&image, &alias).unwrap();
 
-        let query = Query::Image(alias);
+        let query = Query::Image(References::new(vec![image.clone(), alias]).unwrap());
         let ResolvedQuery::Image(resolved) = query.resolve().unwrap() else {
             panic!("expected an image query");
         };
-        assert_eq!(resolved, image.canonicalize().unwrap());
+        assert_eq!(resolved.paths(), [image.canonicalize().unwrap()]);
 
         assert!(matches!(
-            Query::Image(directory.path().to_owned()).resolve(),
+            Query::Image(directory.path().to_owned().into()).resolve(),
             Err(VisionGrepError::QueryImageNotFile { .. })
         ));
         assert!(matches!(
-            Query::Image(directory.path().join("missing.png")).resolve(),
+            Query::Image(directory.path().join("missing.png").into()).resolve(),
             Err(VisionGrepError::QueryImageOpen { .. })
         ));
     }

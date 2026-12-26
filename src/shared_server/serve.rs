@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::address::{bind, socket_path};
-use super::protocol::{self, Request, Response, ResultItem, absolute_path, write_line};
+use super::protocol::{self, Request, Response, ResultItem, write_line};
 use crate::application::{
     CacheMode, PendingQueryWrite, Query, SearchEvent, SearchRequest, SnapshotCache, prepare_index,
     search_with_models,
@@ -240,11 +240,10 @@ fn execute(
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "blank query").into());
                 }
                 protocol::Query::Text(text) => Query::Text(text),
-                protocol::Query::TextAndImage { text, image } => Query::TextAndImage {
-                    text,
-                    image: absolute_path(image)?,
-                },
-                protocol::Query::Image(bytes) => Query::Image(absolute_path(bytes)?),
+                protocol::Query::TextAndImage { text, image } => {
+                    Query::TextAndImage { text, image }
+                }
+                protocol::Query::Image(paths) => Query::Image(paths),
             };
             let (root, index) = target.into_paths()?;
             let request = SearchRequest::new(

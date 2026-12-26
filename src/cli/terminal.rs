@@ -111,11 +111,11 @@ impl Terminal {
         write!(output, "; closest: {:.3} ", result.score)?;
         write_escaped_path(output, &result.path)?;
         if let Some(terms) = result.terms {
-            write!(
-                output,
-                " (image {:.3}, text {:.3})",
-                terms.image_score, terms.text_score
-            )?;
+            write!(output, " (image {:.3}", terms.image_score)?;
+            if let Some(text) = terms.text_score {
+                write!(output, ", text {text:.3}")?;
+            }
+            write!(output, ")")?;
         }
         writeln!(output)
     }
@@ -316,7 +316,7 @@ mod tests {
         terminal
             .write_closest_to(
                 &mut output,
-                &Query::Image("ref.png".into()),
+                &Query::Image(PathBuf::from("ref.png").into()),
                 Thresholds::default(),
                 &result(path),
             )
@@ -333,14 +333,14 @@ mod tests {
         let mut output = Vec::new();
         let query = Query::TextAndImage {
             text: "night".into(),
-            image: "ref.png".into(),
+            image: PathBuf::from("ref.png").into(),
         };
         let closest = SearchResult {
             path: OsString::from_vec(b"a\xff\n.png".to_vec()).into(),
             score: 0.812,
             terms: Some(crate::ranking::TermScores {
                 image_score: 0.612,
-                text_score: 0.214,
+                text_score: Some(0.214),
             }),
         };
         terminal
