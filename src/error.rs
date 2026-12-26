@@ -92,6 +92,16 @@ pub(crate) enum EmbeddingError {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VisionGrepError {
+    #[error("too many results for contact sheet {path} ({count})")]
+    ContactSheetTooLarge { path: PathBuf, count: usize },
+
+    #[error("failed to write contact sheet {path}: {source}")]
+    ContactSheetWrite {
+        path: PathBuf,
+        #[source]
+        source: image::ImageError,
+    },
+
     #[error("the {model} model session lock was poisoned")]
     ModelSessionPoisoned { model: &'static str },
 

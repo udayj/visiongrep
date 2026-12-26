@@ -125,6 +125,8 @@ search other folders while an indexing job is running.
 Output for agents:
 
 - `--json` prints an array of `{"path": ..., "score": ...}` objects, highest score first.
+- `--contact-sheet PATH` writes a PNG regardless of extension. Label N marks the Nth result
+  on stdout (JSON array index N−1). The maximum `--top` is 36. No file is written if nothing matches.
 - `--paths-only` prints one path per line; `-0` separates exact paths with NUL bytes.
 - Exit code `1` means no image met the threshold (default `0.25` for text, `0.60` for images).
   JSON stays `[]`. Check stderr for the closest score and path, even with `--quiet`. There is
@@ -144,6 +146,7 @@ A snippet to adapt for `AGENTS.md` or `CLAUDE.md`:
 To find images by content, use `visiongrep "<description>" <dir> --json --top 10`, or
 `visiongrep --image <file> <dir> --json` for similar images.
 For “like this, but …”, use `visiongrep "<what to change>" --image <file> <dir> --json`.
+Add `--contact-sheet /tmp/sheet.png` and open the sheet to visually confirm matches by number.
 Combine text ideas into one phrase instead of running separate queries.
 Exit code 1 means no image matched.
 Check stderr for the closest score and path. For text, retry with a different description
