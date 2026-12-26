@@ -49,6 +49,18 @@ exhaustive manual checks. Each phrase uses one template and better wording
 could score higher. Only the chosen category of a reference image counts
 for relevance, even when the scene contains other objects.
 
+`python3 benchmarks/bench.py multi-image REF` caches one image search per
+COCO photo, then compares mean and maximum scores for same-subject and
+mixed references. Each eligible category gets ten seeded draws per reference
+count. The single baseline averages individual rankings with all references
+excluded. Mixed pairs use the first files by name. Mixed
+`both@10` counts both labels even on one photo.
+For `unlike`, the first B photo must lack A and at least a third of remaining
+A photos must contain B. Only the subtraction weight is tuned on the 70%
+training split, by hit@10. Same and mixed use all tasks. Pooled acceptance
+at 0.60 compares single, raw mean, normalized mean and max. COCO labels
+approximate relevance.
+
 ## AWS
 
 Copy `aws-settings.example.json` outside the repository and fill in the existing

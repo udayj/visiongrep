@@ -7,7 +7,57 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from benchmarks import aws, bench, calibration, fusion, quality
+from benchmarks import aws, bench, calibration, fusion, multi_image, quality
+
+
+class MultiImageTests(unittest.TestCase):
+    def test_scores(self):
+        raw, best = multi_image.aggregate([[0.25, 0.75], [0.5, 0.25]])
+        self.assertEqual(raw, [0.375, 0.5])
+        self.assertEqual(best, [0.5, 0.75])
+        scores = multi_image.normalized({'a': {'b': 0.5}}, ['a', 'b'], raw)
+        self.assertAlmostEqual(scores[1], 0.5 / (math.sqrt(3) / 2))
+
+    def test_same_draws_are_deterministic_and_exclude_references(self):
+        members = {1: set('abcdef'), 2: set('abcde')}
+        draws = list(multi_image.tasks('same', members, {}, 3))
+        self.assertEqual(draws, list(multi_image.tasks('same', members, {}, 3)))
+        self.assertEqual(len(draws), 10)
+        self.assertNotEqual(draws[0].refs, draws[1].refs)
+        for task in draws:
+            self.assertEqual(task.relevant, members[1].difference(task.refs))
+
+    def test_same_excludes_all_references_even_for_single(self):
+        task = multi_image.Task('same', ['a', 'b'], {'c'}, {1})
+        matrix = {'a': dict(b=1, c=0.8, d=0.5), 'b': dict(a=1, c=0.6, d=0.7), 'c': {}, 'd': {}}
+        categories = {'a': {1}, 'b': {1}, 'c': {1}, 'd': {2}}
+        results = multi_image.evaluate('same', task, matrix, categories, {})
+        self.assertEqual(results['single'], (1, 0.1, 1.5))
+
+    def test_max_accepts_if_any_reference_passes(self):
+        task = multi_image.Task('same', ['a', 'b'], set(), {1})
+        matrix = {'a': dict(b=0.5, c=0.2, d=0.5), 'b': dict(a=0.5, c=0.6, d=0.4), 'c': {}, 'd': {}}
+        categories = {'a': {1}, 'b': {1}, 'c': {2}, 'd': {2}}
+        thresholds = {}
+        multi_image.evaluate('same', task, matrix, categories, thresholds)
+        self.assertEqual(thresholds[2, 'max'][1], [True, False])
+        self.assertEqual(thresholds[2, 'single'][1].count(True), 1)
+
+    def test_mixed_rejects_shared_third_category(self):
+        members = {1: set('abcd'), 2: set('efgh')}
+        categories = {'a': {1, 3}, 'e': {2, 3}}
+        self.assertEqual(list(multi_image.tasks('mixed', members, categories, 1)), [])
+        categories['e'] = {2}
+        task, = multi_image.tasks('mixed', members, categories, 1)
+        self.assertEqual(task.relevant, set('bcdfgh'))
+
+    def test_unlike_requires_one_third_overlap_after_removing_likes(self):
+        members = {1: set('bcdefghi'), 2: set('ade')}
+        task, = multi_image.tasks('unlike', members, {}, 2)
+        self.assertEqual(task.refs, ['b', 'c', 'a'])
+        self.assertEqual(task.relevant, set('fghi'))
+        members[2].remove('e')
+        self.assertEqual(list(multi_image.tasks('unlike', members, {}, 2)), [])
 
 
 class FusionTests(unittest.TestCase):
