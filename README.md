@@ -25,6 +25,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/udayj/visiongrep/releas
 ```sh
 visiongrep "a dog on a beach" ./photos
 visiongrep --image ./reference.jpg ./photos
+visiongrep "at night" --image ./reference.jpg ./photos
 ```
 
 To build from a checkout instead, run `cargo build --release` and use
@@ -82,7 +83,8 @@ same value. Use `--threshold -1` to return the top candidates regardless of scor
 Combined searches rank by the sum of two robust z-scores. Each term uses
 `(cosine - median) / (1.4826 × MAD)`, where MAD is the median absolute deviation.
 Both statistics include all candidates before filtering and exclude the reference image.
-A term with zero MAD contributes zero. Text output and JSON report this sum as `score`.
+A term with zero MAD contributes zero. Text output and JSON report this sum as `score`. It is
+not a cosine and has no fixed range; in a small folder it can reach about 10.
 Only combined JSON results also include the raw cosines `image_score` and `text_score`.
 
 Use `--null` for exact paths separated by NUL bytes, or `--quiet` to suppress progress.
@@ -209,6 +211,6 @@ for preparation instructions and [benchmarks](benchmarks/README.md) for performa
 
 Releases are built by [dist](https://opensource.axo.dev/cargo-dist/) from
 `dist-workspace.toml`. Bump the version in `Cargo.toml`, update `CHANGELOG.md`, merge to `main`,
-then push a matching tag such as `v0.4.1`. The release workflow builds the three target archives,
+then push a matching tag such as `v0.6.0`. The release workflow builds the three target archives,
 the shell installer and checksums, and publishes them as a GitHub release. Run `dist generate`
 after changing the dist configuration or upgrading dist. The crate is not published to crates.io.
