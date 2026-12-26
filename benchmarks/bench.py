@@ -19,10 +19,11 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
-    from . import aws, calibration, quality
+    from . import aws, calibration, fusion, quality
 else:
     import aws
     import calibration
+    import fusion
     import quality
 
 HERE = Path(__file__).resolve().parent
@@ -93,7 +94,7 @@ def build(sha):
     binary.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='visiongrep-build-') as tmp:
         tree = Path(tmp) / 'source'
-        subprocess.run(['git', 'worktree', 'add', '--detach', str(tree), sha], cwd=ROOT, check=True)
+        subprocess.run(['git', 'worktree', 'add', '--detach', str(tree), sha], cwd=ROOT, check=True, stdout=sys.stderr)
         try:
             subprocess.run(['cargo', 'build', '--release', '--locked'], cwd=tree, check=True)
             with tempfile.NamedTemporaryFile(dir=binary.parent, delete=False) as output:
@@ -347,17 +348,12 @@ def quality_command(args):
         print(f'top-10 identical: {quality.top10_agreement(*all_runs):.4f}')
 
 
-def calibration_command(args):
-    sha = resolve(args.ref)
-    spec = HERE / 'corpora/quality-500.json'
-    path = CACHE / 'calibration' / f'{sha}-{digest(spec)[:12]}.json'
-    rows = inputs()
-    categories = {row['file_name']: set(row['category_ids']) for row in rows}
+def cached_matrix(sha, rows, queries, key):
+    path = CACHE / 'calibration' / f'{sha}-{key}.json'
     if path.is_file():
         matrix = read(path)
     else:
         verify(rows)
-        queries = read(spec)['queries']
         with tempfile.TemporaryDirectory(prefix='vg-calibration-', dir='/tmp') as tmp:
             state = stage(Path(tmp), build(sha), rows)
             matrix = calibration.collect(sha, state, queries, run)
@@ -370,7 +366,30 @@ def calibration_command(args):
             temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
+    return matrix
+
+
+def calibration_inputs(ref):
+    sha = resolve(ref)
+    rows = inputs()
+    spec = HERE / 'corpora/quality-500.json'
+    queries = read(spec)['queries']
+    matrix = cached_matrix(sha, rows, queries, digest(spec)[:12])
+    return sha, rows, queries, matrix
+
+
+def calibration_command(args):
+    sha, rows, _, matrix = calibration_inputs(args.ref)
+    categories = {row['file_name']: set(row['category_ids']) for row in rows}
     calibration.report(sha, matrix, categories)
+
+
+def fusion_command(args):
+    sha, rows, queries, matrix = calibration_inputs(args.ref)
+    groups, phrases, text, images = fusion.prepare(matrix, queries, rows)
+    key = hashlib.sha256(json.dumps(phrases).encode()).hexdigest()[:12]
+    scores = cached_matrix(sha, rows, phrases, f'fusion-{key}')
+    fusion.report(sha, matrix['images'], groups, text, images, scores)
 
 
 def add_compare_flags(parser):
@@ -388,6 +407,7 @@ def main():
     p.add_argument('cand')
     add_compare_flags(p)
     sub.add_parser('calibration').add_argument('ref')
+    sub.add_parser('fusion').add_argument('ref')
     p = sub.add_parser('quality')
     p.add_argument('ref')
     p.add_argument('cand', nargs='?')
@@ -421,6 +441,8 @@ def main():
             quality_command(args)
         elif args.action == 'calibration':
             calibration_command(args)
+        elif args.action == 'fusion':
+            fusion_command(args)
         elif args.action in ('aws-run', 'aws-script'):
             if args.action == 'aws-run':
                 aws.validate_compare_options(args.samples, args.scenarios)

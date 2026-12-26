@@ -38,6 +38,17 @@ so they cannot show how high chance matches score at 100,000 images. Absences
 rely on COCO labels without exhaustive manual checks, and image queries use
 shared categories as an approximation of relevance.
 
+`python3 benchmarks/bench.py fusion REF` compares combined text and image
+rankings against single terms and, for text pairs, a single phrased query.
+All eligible pairs enter the 70/30 split without a cap. Only `and` pairs are
+unordered. Negation requires B in at least a third of A images after excluding
+any reference image. Paired counts show test-task wins, losses and ties on
+hit@10 against raw-sum for z-sum and, where applicable, the phrased query.
+The 500 photos include no screenshots. Relevance uses COCO labels without
+exhaustive manual checks. Each phrase uses one template and better wording
+could score higher. Only the chosen category of a reference image counts
+for relevance, even when the scene contains other objects.
+
 ## AWS
 
 Copy `aws-settings.example.json` outside the repository and fill in the existing
