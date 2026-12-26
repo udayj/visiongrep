@@ -1,26 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
-- Combine text and a reference image with `visiongrep "at night" --image ref.jpg ./photos`.
-  Results must pass both thresholds and are ranked by the sum of robust z-scores. Combined
-  JSON results include both raw cosines as `image_score` and `text_score`.
-- Raise the default `--image` threshold to 0.60 and keep text at 0.25. When no image meets
-  the threshold, report the closest candidate's score and path on stderr, even with `--quiet`.
-  Text output no longer prints its column header when nothing matches.
-- Reuse in-memory image index snapshots across searches in the shared server.
+Upgrading re-embeds every indexed image and cached text query once, on each folder's next use.
+
+- Combine a text query with a reference image, as in `visiongrep "at night" --image ref.jpg
+  ./photos`. A result must pass both the text and the image threshold, and results are ranked by
+  the sum of each term's robust z-score across the folder, so the image term does not drown out
+  the text. `--threshold` sets both thresholds. Combined JSON results add the raw cosines
+  `image_score` and `text_score`; their `score` is the z-score sum, not a cosine.
+- Raise the default `--image` threshold from 0.25 to 0.60 and keep text at 0.25. When no image
+  meets the threshold, report the closest candidate's score and path on stderr, even with
+  `--quiet`. Text output no longer prints its column header when nothing matches.
 - Run the text model only on a query's tokens instead of padding every query to 77. On an Apple
   M4 Pro, a novel text query on a warm shared server drops from 11.5 to 5.9 ms (`text_inference`
   8.0 → 3.8 ms). The text model stays FP32 and its embeddings match the previous model, but its
-  file changes, so cached query embeddings are re-embedded once; image indexes are unchanged.
+  file changes, so cached query embeddings are re-embedded once.
+- Decode large JPEGs and embedded RAW previews at 1/2, 1/4 or 1/8 scale when the short edge stays
+  at least 512 pixels, falling back to a full decode if that fails. This reduces decoding work
+  during indexing; existing indexes re-embed their images once.
+- The shared server keeps up to 1,024 text query embeddings in memory and reuses them across
+  folders, and writes new query embeddings to SQLite after replying.
+- The shared server reuses in-memory image index snapshots across searches, skipping the SQLite
+  vector load when a folder is unchanged.
 - `--timing` searches use the shared server instead of forcing an in-process run, so warm-server
   latency can be broken down by phase. The report adds `environment.execution`, which records
-  whether the shared server served the search and whether each model session was already loaded.
-  Use `--no-server --timing` to time an in-process run.
+  whether the shared server served the search and whether each model session was already loaded,
+  and a `memory_hit` query cache state. Use `--no-server --timing` to time an in-process run.
 - Time phases that were previously untimed or merged into others: server connection, socket
   transport, index lock wait, model session lock wait, query cache lookup and write, index close,
   and `--reindex` index installation.
 - Stop counting the macOS total-memory lookup (a `sysctl` subprocess) toward `total_wall_ms`.
+- Fall back to an in-process search on macOS when the shared server closes a connection while
+  the request is being sent (`ENOTCONN`), instead of failing.
+- Add offline benchmarks for score calibration and combined queries (`bench.py calibration` and
+  `bench.py fusion`), which set the new image threshold and the combined ranking.
 
 ## 0.5.0
 
