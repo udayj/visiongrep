@@ -7,7 +7,88 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from benchmarks import aws, bench, calibration, quality
+from benchmarks import aws, bench, calibration, fusion, quality
+
+
+class FusionTests(unittest.TestCase):
+    def test_scores(self):
+        pair = fusion.terms('abcd', [1, None, 3, 5], [4, 100, 3, 2], {'b', 'd'})
+        self.assertEqual(pair.relevant, {2})
+        z = 1 / 1.4826
+        self.assertEqual(pair.za, [-z, 0, z])
+        self.assertEqual(pair.zb, [z, 0, -z])
+        self.assertEqual(fusion.combine(pair, 'raw-sum', 1), [5, 6, 7])
+        self.assertEqual(fusion.combine(pair, 'raw-sum', -0.5), [-1, 1.5, 4])
+        self.assertEqual(fusion.combine(pair, 'z-sum', 1), [0, 0, 0])
+        self.assertEqual(fusion.combine(pair, 'z-sum', -1), [-2 * z, 0, 2 * z])
+
+    def test_metrics(self):
+        scores = [1] * 10 + [2]
+        self.assertEqual(fusion.metrics(scores, {0, 8, 9}), (1, 0.2, 2))
+        self.assertEqual(fusion.metrics(scores, {9}), (0, 0, 10))
+
+    def test_tasks(self):
+        members = {1: set('abcdefgh'), 2: set('abcdijk')}
+        expected = {'and': 'abcd', 'not': 'efgh', 'image+text': 'bcd', 'image-not': 'efgh'}
+        for kind, matches in expected.items():
+            count, train, test = fusion.tasks(kind, members, {1: 'a'})
+            self.assertEqual(count, 2 if kind == 'not' else 1)
+            task = next(t for t in train + test if t.a == 1)
+            self.assertEqual(task.relevant, set(matches))
+            for missing in ('abd', 'ef', 'i'):
+                few = {a: names - set(missing) for a, names in members.items()}
+                self.assertEqual(fusion.tasks(kind, few, {1: 'c'})[0], 0)
+        members[1].remove('d')
+        self.assertEqual(fusion.tasks('image+text', members, {1: 'a'})[0], 0)
+        self.assertEqual(fusion.tasks('image-not', members, {1: 'e'})[2][0].relevant, set('fgh'))
+
+    def test_oracle_excludes_baselines(self):
+        a, b = [0] * 10 + [1], [2] * 10 + [0]
+        pair = fusion.Terms(a, b, a, b, {10})
+        results = fusion.evaluate(pair, {}, None)
+        self.assertEqual(results['A only'], (1, 0.1, 1))
+        self.assertEqual(results['oracle'], (0, 0, 10))
+        self.assertEqual(fusion.evaluate(pair, {}, a)['oracle'], (1, 0.1, 1))
+
+    def test_and_pairs_and_split(self):
+        members = {a: {0, 1, 2, 3 * a, 3 * a + 1, 3 * a + 2} for a in range(12, 0, -1)}
+        count, train, test = fusion.tasks('and', members, {})
+        self.assertEqual((count, len(train), len(test)), (66, 46, 20))
+        expected = {f'and:{a}:{b}' for a in members for b in members if a < b}
+        self.assertEqual({t.intent for t in train + test}, expected)
+        training = calibration.training_intents(dict(intent=key) for key in expected)
+        self.assertEqual({t.intent for t in train}, training)
+
+    def test_ordered_pairs(self):
+        members = {1: set('abcdefgh'), 2: set('abcdijkl')}
+        for kind in ('not', 'image+text', 'image-not'):
+            _, train, test = fusion.tasks(kind, members, {1: 'e', 2: 'i'})
+            self.assertEqual({(t.a, t.b) for t in train + test}, {(1, 2), (2, 1)})
+
+    def test_negation_third(self):
+        members = {1: set('abcdef'), 2: set('abijk')}
+        def eligible(kind, references):
+            _, train, test = fusion.tasks(kind, members, references)
+            return any(t.a == 1 for t in train + test)
+
+        self.assertTrue(eligible('not', {}))  # 2/6
+        members[1].add('g')
+        self.assertFalse(eligible('not', {}))  # 2/7
+        self.assertTrue(eligible('image-not', {1: 'g'}))  # 2/6
+        self.assertFalse(eligible('image-not', {1: 'a'}))  # 1/6
+
+    def test_paired_counts(self):
+        hits = [(1, 0), (0, 1), (1, 0), (1, 1), (0, 0), (1, 1)]
+        for method in ('z-sum', 'phrase'):
+            rows = [{method: (hit, 0, 0), 'raw-sum': (raw, 0, 0)} for hit, raw in hits]
+            self.assertEqual(fusion.paired_counts(rows, method), (2, 1, 3))
+
+    def test_tune(self):
+        for gap, expected in [(0.1, 0.25), (0.4, 0.5), (0.8, 1)]:
+            a, b = [gap] * 10 + [0], [1] * 10 + [0]
+            pair = fusion.Terms(a, b, a, b, {10})
+            for method in fusion.SUMS:
+                self.assertEqual(fusion.tune([pair], method), expected)
 
 
 class CalibrationTests(unittest.TestCase):
