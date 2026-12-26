@@ -67,6 +67,13 @@ pub(crate) struct Cli {
     threshold: Option<SimilarityThreshold>,
 
     #[arg(
+        long,
+        value_name = "PATH",
+        help = "Write a numbered PNG grid of matches (maximum --top 36)"
+    )]
+    contact_sheet: Option<PathBuf>,
+
+    #[arg(
         long = "json",
         conflicts_with = "paths_only",
         help = "Output results as JSON"
@@ -154,6 +161,7 @@ pub(crate) enum ServerAction {
 
 pub(crate) struct Command {
     pub(crate) request: SearchRequest,
+    pub(crate) contact_sheet: Option<PathBuf>,
     pub(crate) output_format: OutputFormat,
     pub(crate) quiet: bool,
     pub(crate) timing_destination: Option<TimingDestination>,
@@ -192,6 +200,15 @@ impl Cli {
     }
 
     pub(crate) fn into_command(self) -> Result<Command, clap::Error> {
+        if self.contact_sheet.is_some() && self.top.get() > crate::contact_sheet::MAX_RESULTS {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                format!(
+                    "--contact-sheet requires --top of {} or less",
+                    crate::contact_sheet::MAX_RESULTS
+                ),
+            ));
+        }
         let first = self.query_or_path.ok_or_else(missing_path)?;
         let (query, path) = match (self.path, self.image) {
             (Some(path), None) => (Query::Text(parse_query(first)?), path),
@@ -249,6 +266,7 @@ impl Cli {
                     ArtifactVerification::Fast
                 },
             ),
+            contact_sheet: self.contact_sheet,
             output_format,
             quiet: self.quiet,
             timing_destination: self
@@ -281,6 +299,56 @@ fn parse_query(value: OsString) -> Result<String, clap::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_sheet_preserves_output_format() {
+        for (flag, format) in [
+            ("--json", OutputFormat::Json),
+            ("--paths-only", OutputFormat::PathsOnly),
+            ("-0", OutputFormat::PathsNull),
+        ] {
+            let command = Cli::try_parse_from([
+                "visiongrep",
+                "bike",
+                "photos",
+                "--top",
+                "16",
+                flag,
+                "--contact-sheet",
+                "sheet.png",
+            ])
+            .unwrap()
+            .into_command()
+            .unwrap();
+            assert_eq!(command.contact_sheet, Some(PathBuf::from("sheet.png")));
+            assert_eq!(command.output_format, format);
+        }
+    }
+
+    #[test]
+    fn only_contact_sheets_limit_top_to_36() {
+        let args = ["visiongrep", "bike", "photos", "--top", "37"];
+        assert!(Cli::try_parse_from(args).unwrap().into_command().is_ok());
+        let cli =
+            Cli::try_parse_from(args.into_iter().chain(["--contact-sheet", "sheet.png"])).unwrap();
+        assert_eq!(
+            cli.into_command().err().unwrap().kind(),
+            ErrorKind::ArgumentConflict
+        );
+        let command = Cli::try_parse_from([
+            "visiongrep",
+            "bike",
+            "photos",
+            "--top",
+            "36",
+            "--contact-sheet",
+            "sheet.png",
+        ])
+        .unwrap()
+        .into_command()
+        .unwrap();
+        assert_eq!(command.output_format, OutputFormat::Text);
+    }
 
     #[test]
     fn server_run_takes_no_arguments() {

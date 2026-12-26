@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `--contact-sheet PATH` to save up to 36 matches as a numbered PNG grid in result order.
+
 ## 0.6.0
 
 Upgrading re-embeds every indexed image and cached text query once, on each folder's next use.

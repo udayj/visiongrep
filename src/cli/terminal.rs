@@ -11,7 +11,7 @@ use crate::model::ArtifactEvent;
 use crate::ranking::{SearchResult, Thresholds};
 use crate::shared_server::Event;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
     Text,
     Json,

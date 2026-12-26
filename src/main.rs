@@ -2,6 +2,7 @@
 
 mod application;
 mod cli;
+mod contact_sheet;
 mod decode;
 mod embedding;
 mod error;
@@ -92,7 +93,12 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
         }
     };
     let status = match &ranking {
-        Ranking::Matches(_) => ExitStatus::Found,
+        Ranking::Matches(results) => {
+            if let Some(path) = &command.contact_sheet {
+                contact_sheet::write(results, path)?;
+            }
+            ExitStatus::Found
+        }
         Ranking::NoMatch { closest } => {
             if let Some(result) = closest {
                 terminal.write_closest(
