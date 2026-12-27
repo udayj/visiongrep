@@ -1,26 +1,38 @@
 # visiongrep
 
-Search local images with a description, one or more reference images, or both. VisionGrep is a
-Rust CLI that runs CLIP inference locally and caches embeddings in SQLite for repeated searches.
-It recursively searches JPEG, PNG, WebP, BMP, GIF, TIFF, and supported camera RAW files without
-following symbolic links. On macOS it also searches HEIC and HEIF files (`.heic`, `.heif`, `.hif`).
-VisionGrep indexes the first frame of a GIF and the first page of a TIFF. For RAW files
-(`.cr2`, `.nef`, `.arw`, `.dng`, `.rw2`, `.pef`, `.raf`, `.cr3`), it uses the embedded JPEG
-preview and skips files without a usable preview at least 256 pixels on its short edge.
+visiongrep searches a folder of images by what is in them. You describe what you want, show it
+an example, or do both, and it prints the closest matches.
 
-It is built to be called by scripts and AI coding agents as well as people: results go to stdout
-in stable text, JSON or NUL-separated formats, diagnostics go to stderr, and exit codes separate
-"no match" from errors. See [Use with AI agents](#use-with-ai-agents).
+```sh
+visiongrep "a dog on a beach" ./photos
+```
+
+It is written mainly for coding agents such as Claude Code and Codex, though it works just as
+well by hand. An agent is good at knowing what it wants (a cover photo for a site, more pictures
+like the three already in a mood board) and bad at opening four thousand files to find them.
+visiongrep does the finding and leaves the choosing to the agent.
+
+Results are printed to stdout as plain text, JSON or NUL-separated paths, so they can go
+straight into `jq`, `xargs`, `cp` or anything else. Progress and errors go to stderr. Exit code 1
+means nothing matched and 2 means something went wrong.
+
+The CLIP models run on your machine. They are downloaded once, about 375 MB, and after that
+searches work offline.
 
 ## Install
 
 Prebuilt binaries are available for Apple Silicon macOS and Linux (x86_64 and arm64, glibc 2.39
 or newer, such as Ubuntu 24.04). Intel Macs are not supported because ONNX Runtime publishes no
-prebuilt CPU binaries for them. Install the latest release into `~/.cargo/bin`:
+prebuilt CPU binaries for them. To install the latest release into `~/.cargo/bin`:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/udayj/visiongrep/releases/latest/download/visiongrep-installer.sh | sh
 ```
+
+To build from a checkout, run `cargo build --release` and use `./target/release/visiongrep`. You
+need Rust 1.89 or newer and a C compiler. The optimized build takes several minutes.
+
+## Examples
 
 ```sh
 visiongrep "a dog on a beach" ./photos
@@ -29,34 +41,80 @@ visiongrep "at night" --image ./reference.jpg ./photos
 visiongrep "a dog on a beach" ./photos --contact-sheet ./sheet.png
 ```
 
-To build from a checkout instead, run `cargo build --release` and use
-`./target/release/visiongrep`. Building needs Rust 1.89 or newer and a C compiler; the optimized
-build takes several minutes.
+The first search of a folder is slow because every image has to be embedded. The embeddings are
+saved in `.visiongrep.db` inside the folder, so later searches only have to embed the query.
 
-Required model artifacts are downloaded automatically on first use. They are stored in
-`$XDG_CACHE_HOME/visiongrep/models/`, or `~/.cache/visiongrep/models/` when `XDG_CACHE_HOME` is unset
-or empty. Once the required models are cached, searches can run offline. An image query excludes
-all reference images from results.
+Some ways to use the output:
 
-The DataComp CLIP vision model uses dynamic INT8 quantization, with the final projection and first
-transformer block kept in FP32. The FP32 text model runs only on a query's tokens rather than a
-fixed 77. The vision model is about 119 MB; the text model and tokenizer add
-about 257 MB. Changing the vision model causes existing indexes to
-re-embed images once on their next use; changing the text model re-embeds cached queries.
+Picking a cover photo. Ask for a dozen candidates and a contact sheet. The images on the sheet
+are numbered in the same order as the results, so whoever looks at it, you or an agent, can say
+"number 4" and get the path back.
 
-On first use, VisionGrep also saves an optimized ONNX graph under `models/optimized/` for each
-model it loads. Later processes reuse compatible graphs to reduce model startup work. The vision
-and text graphs are cached separately; the tokenizer is unchanged. The first use still pays the
-optimization and save cost. On Apple Silicon, the optimized vision and text graphs measured about
-119 MB and 254 MB respectively, adding about 373 MB of disk usage; sizes can vary by platform.
-Already-running services reuse their loaded sessions.
+```sh
+visiongrep "wide landscape, dark sky, empty space at the top" ./photos \
+  --top 12 --json --contact-sheet /tmp/sheet.png
+```
 
-Optimized graphs are tied to the source model, ONNX Runtime build and local hardware configuration.
-If an optimized graph cannot be used or saved, VisionGrep falls back to the original model.
-Removing `models/optimized/` causes the graphs to be rebuilt on subsequent use.
-`--no-cache` bypasses the SQLite index, while model artifacts and optimized graphs remain cached.
+Filling out a mood board. Pass the pictures you already have and copy out what comes back:
 
-## Options
+```sh
+mkdir -p board
+visiongrep --image a.jpg --image b.jpg --image c.jpg ./archive --top 30 -0 |
+  xargs -0 -I{} cp {} ./board/
+```
+
+Choosing your own cutoff. `--threshold -1` turns off the built-in threshold and `jq` does the
+filtering instead:
+
+```sh
+visiongrep "receipts or invoices" ./scans --top 50 --threshold -1 --json |
+  jq -r '.[] | select(.score > 0.22) | .path'
+```
+
+## Using it from an agent
+
+Any agent that can run shell commands can use visiongrep. The skill in
+[skills/visiongrep/SKILL.md](skills/visiongrep/SKILL.md) explains to the agent when to reach for
+it, how to read the scores and what to do when nothing matches. To install it, copy the
+`skills/visiongrep` folder into your agent's skills directory, for example `~/.claude/skills/` for
+Claude Code or `~/.codex/skills/` for Codex.
+
+If your agent doesn't load skills, a few lines in `AGENTS.md` or `CLAUDE.md` cover the essentials:
+
+```markdown
+To find images by content, run `visiongrep "<description>" <dir> --json --top 10`.
+For images similar to a file, run `visiongrep --image <file> <dir> --json`. For "more like
+these", pass several `--image` files. For "like this, but ...", combine text and `--image`.
+Add `--contact-sheet /tmp/sheet.png` and look at the sheet to check matches by number.
+Exit code 1 means nothing matched. Read the closest score on stderr, then retry once with a
+different description or `--threshold 0.2`. If that still turns up nothing relevant, say the
+image isn't there; don't open images one by one. Never pass `--reindex`.
+```
+
+Index the folder first. The first use of a folder downloads the models and embeds every image.
+For a few thousand photos that takes minutes, which is longer than most agents will wait for a
+command. Run `visiongrep index DIR` yourself before handing the folder over, or tell the agent to
+run it with a long timeout. If it gets cut off, running it again picks up where it stopped. After
+that a new query takes well under a second and a repeated one a few milliseconds.
+
+What the output looks like:
+
+- `--json` prints an array of `{"path": ..., "score": ...}` objects, best match first. Searches
+  with several `--image` files, or with text and `--image`, add `image_score`. The combined
+  search also adds `text_score`.
+- `--contact-sheet PATH` writes a PNG whatever the extension. Label N is the Nth result on stdout,
+  which is index N−1 in the JSON array. `--top` can go up to 36 with a sheet. Nothing is written
+  if nothing matches.
+- `--paths-only` prints one path per line. `-0` separates exact paths with NUL bytes.
+- Exit code 1 means no image met the threshold. The JSON is `[]` and stderr names the closest
+  score and path, even with `--quiet`. There is no closest image if the folder is empty or holds
+  only the reference images.
+- Progress, warnings and errors only ever go to stderr. `--quiet` turns progress off.
+
+visiongrep finds and ranks images. It doesn't tag, move, rename or edit them, keep a photo
+library, or call a language model. That's the agent's job, or the job of the rest of your shell.
+
+## Search options
 
 ```sh
 visiongrep "sunset" ./photos --top 10 --threshold 0.3
@@ -70,151 +128,138 @@ visiongrep "sunset" ./photos --no-cache
 visiongrep --help
 ```
 
-By default, VisionGrep returns up to five results with a minimum cosine similarity of `0.25`
-for text or `0.60` for `--image`. Use `--threshold` to override either default. Results go to
-stdout. If no candidate meets the threshold, stderr shows the closest score and path when
-available, even with `--quiet`.
+By default you get up to five results. Text searches need a cosine similarity of at least `0.25`
+and image searches at least `0.60`. `--threshold` overrides either one. When nothing reaches the
+threshold, stderr shows the closest score and path, even with `--quiet`:
 
 ```text
 no image reached the threshold 0.6; closest: 0.552 ./photos/IMG_1.jpg
 ```
 
-Give up to eight `--image` files to rank by mean cosine similarity across distinct references.
-A match passes the image threshold if any reference reaches it, and JSON reports that best
-cosine as `image_score` when there are several references. The `score` shown, in text output
-too, is the mean, so it can be below the threshold for an image that passed. Excluding matches
-with an “unlike” image is unsupported because it didn’t improve results in the benchmark.
+Text scores are lower than you might expect. A good text match often lands between 0.25 and 0.35,
+while similar images usually score about 0.6 or higher.
 
-For “like this, but at night”, use `visiongrep "at night" --image ref.jpg ./photos`.
-A result must meet **both** cosine thresholds. An explicit `--threshold` sets both to the
-same value. Use `--threshold -1` to return the top candidates regardless of score.
+### Several reference images
 
-Combined searches rank by the sum of two robust z-scores. The image term uses the mean
-cosine across references. Each term uses `(value - median) / (1.4826 × MAD)`, where MAD is
-the median absolute deviation. Both statistics include all candidates before filtering and
-exclude all references.
-A term with zero MAD contributes zero. Text output and JSON report this sum as `score`. It is
-not a cosine and has no fixed range; in a small folder it can reach about 10.
-Combined JSON results include the best image and raw text cosines `image_score` and `text_score`.
+You can pass `--image` up to eight times. Results are ranked by their mean cosine similarity to
+the distinct references. A result passes if any one reference reaches the threshold, and with
+several references the JSON reports that best cosine as `image_score`. The `score` shown, in text
+output too, is the mean, so it can be below the threshold for an image that passed. There is no
+way to exclude images that look like an "unlike" example. We tried it and it didn't improve the
+benchmark results.
 
-`--contact-sheet PATH` also saves the matches as a numbered PNG grid, with label N for the Nth
-result, so you can check them at a glance. It allows `--top` up to 36 and writes nothing when no
-image matches.
+### Text and an image together
 
-Use `--null` for exact paths separated by NUL bytes, or `--quiet` to suppress progress.
+For "like this, but at night", run `visiongrep "at night" --image ref.jpg ./photos`. A result has
+to meet both the text and the image threshold. An explicit `--threshold` sets both to the same
+value, and `--threshold -1` returns the top candidates whatever they score.
 
-Place a search option before a query that is also a subcommand name, as in
+Combined searches are ranked by the sum of two robust z-scores, one for the text cosine and one
+for the image cosine (the mean across references). Each term is
+`(value - median) / (1.4826 × MAD)`, where MAD is the median absolute deviation. Both statistics
+are taken over every candidate before filtering, leaving out the references. A term with zero MAD
+counts as zero. Text output and JSON report the sum as `score`. It isn't a cosine and has no fixed
+range; in a small folder it can reach about 10. The JSON also includes the raw cosines as
+`image_score` (best across references) and `text_score`.
+
+### Other details
+
+`--contact-sheet PATH` saves the matches as a numbered PNG grid alongside the normal output, with
+label N for the Nth result. It allows `--top` up to 36 and writes nothing when no image matches.
+
+`--null` (or `-0`) prints exact paths separated by NUL bytes. `--quiet` hides progress.
+
+If your query is also the name of a subcommand, put an option before it:
 `visiongrep --top 5 server ./photos`.
 
-Exit codes are `0` for matches, `1` for no matches, and `2` for an operational or argument error.
+Exit codes are `0` for matches, `1` for no matches and `2` for an operational or argument error.
 
-## Prepare a folder ahead of time
+## Index a folder ahead of time
 
 ```sh
 visiongrep index ./photos
 ```
 
-`index` downloads any missing models, embeds new or changed images, and prepares both models'
-optimized graphs, without running a query. Afterwards the first search only needs to embed its
-query. It accepts `--index-path PATH` and `--quiet`, exits `0` on success and `2` on error, and
-writes nothing to stdout. Run it again at any time; unchanged images are skipped.
+`index` downloads any missing models, embeds new or changed images and prepares the optimized
+model graphs, without running a query. Afterwards the first search only has to embed its query.
+It accepts `--index-path PATH` and `--quiet`, exits `0` on success and `2` on error, and writes
+nothing to stdout. You can run it again at any time; unchanged images are skipped.
 
-Indexing saves its progress every 256 images, so an interrupted `index` or search resumes where
-it stopped when run again. An interrupted model download restarts that file. When stderr is not a
-terminal, progress is reported as `Indexed N/TOTAL images` lines instead of a progress bar.
+Progress is saved every 256 images, so an interrupted `index` or search carries on where it
+stopped when you run it again. An interrupted model download starts that file over. When stderr
+isn't a terminal, progress is printed as `Indexed N/TOTAL images` lines instead of a bar.
 
-## Use with AI agents
+## Supported formats
 
-Coding agents with a shell, such as Claude Code or Codex, can call `visiongrep` directly. The
-first use of a folder is the slow part: it downloads about 375 MB of models and embeds every image,
-which can take minutes for a few thousand photos and exceed an agent's command timeout. Run
-`visiongrep index DIR` once yourself before handing the folder to an agent, or let the agent run
-it with a long timeout. After that, a new query takes well under a second and a repeated query
-takes a few milliseconds. If an agent's command is cut off while indexing, running it again
-continues from the saved progress.
+visiongrep searches folders recursively and doesn't follow symbolic links. It reads JPEG, PNG,
+WebP, BMP, GIF and TIFF, and on macOS also HEIC and HEIF (`.heic`, `.heif`, `.hif`). For a GIF it
+uses the first frame and for a TIFF the first page.
 
-Ordinary searches and indexing reuse a server that starts automatically. The same server can
-search other folders while an indexing job is running.
+Camera RAW files (`.cr2`, `.nef`, `.arw`, `.dng`, `.rw2`, `.pef`, `.raf`, `.cr3`) are searched
+through their embedded JPEG preview. Files whose preview is smaller than 256 pixels on the short
+edge are skipped.
 
-Output for agents:
+## Models
 
-- `--json` prints an array of `{"path": ..., "score": ...}` objects in ranking order. Searches
-  with several `--image` files or with text and `--image` add `image_score`, and the latter also
-  `text_score`.
-- `--contact-sheet PATH` writes a PNG regardless of extension. Label N marks the Nth result
-  on stdout (JSON array index N−1). The maximum `--top` is 36. No file is written if nothing matches.
-- `--paths-only` prints one path per line; `-0` separates exact paths with NUL bytes.
-- Exit code `1` means no image met the threshold (default `0.25` for text, `0.60` for images).
-  JSON stays `[]`. Check stderr for the closest score and path, even with `--quiet`. There is
-  no closest image if the folder is empty or contains only reference images.
-- For `visiongrep "at night" --image ref.jpg DIR --json`, both raw cosines (`image_score`
-  and `text_score`) must meet their thresholds. The ranking `score` is their robust z-score sum.
-  An explicit `--threshold` applies to both terms. Use `--threshold -1` to get the top candidates
-  regardless of score.
-- Progress, warnings and errors go to stderr only; `--quiet` suppresses progress.
+The models are downloaded on first use into `$XDG_CACHE_HOME/visiongrep/models/`, or
+`~/.cache/visiongrep/models/` if `XDG_CACHE_HOME` is unset or empty. Once they are there,
+searches run offline.
 
-Requests using the same index wait for one another, including during `--reindex`. A message
-on stderr reports the wait unless `--quiet` is set.
+The image side is a DataComp CLIP vision model, about 119 MB, with dynamic INT8 quantization. The
+final projection and the first transformer block are kept in FP32. The text model and tokenizer
+add about 257 MB. The text model is FP32 and runs only over the query's own tokens rather than a
+fixed 77. If the vision model changes, existing indexes re-embed their images once on next use;
+if the text model changes, cached queries are re-embedded.
 
-A snippet to adapt for `AGENTS.md` or `CLAUDE.md`:
+The first time a model is loaded, visiongrep also saves an optimized ONNX graph for it under
+`models/optimized/`, and later processes reuse it to start faster. That first load pays for the
+optimization. On Apple Silicon the optimized vision and text graphs came to about 119 MB and
+254 MB, roughly 373 MB of extra disk; sizes vary by platform.
 
-```markdown
-To find images by content, use `visiongrep "<description>" <dir> --json --top 10`, or
-`visiongrep --image <file> <dir> --json` for similar images.
-For “more like these”, give several `--image` files.
-For “like this, but …”, use `visiongrep "<what to change>" --image <file> <dir> --json`.
-Add `--contact-sheet /tmp/sheet.png` and open the sheet to visually confirm matches by number.
-Combine text ideas into one phrase instead of running separate queries.
-Exit code 1 means no image matched.
-Check stderr for the closest score and path. For text, retry with a different description
-or `--threshold 0.2` before concluding nothing matches.
-If that retry returns only unrelated images, the image is not in the folder. Say so; do not open
-or scan images one by one to double-check.
-Text scores are raw cosine similarities. Good text matches often score around 0.25–0.35.
-Similar images typically score about 0.6 or higher. For several references, image_score is
-the best cosine. For combined searches, read image_score and text_score for the raw cosines.
-Use score only for ranking.
-Never pass `--reindex`.
-```
+Optimized graphs are tied to the source model, the ONNX Runtime build and the local hardware. If
+one can't be used or saved, visiongrep falls back to the original model. Delete
+`models/optimized/` and the graphs are rebuilt the next time they're needed. `--no-cache` skips
+the SQLite index but still uses the cached models and graphs.
 
-## Automatic shared server
+## Shared server
 
-Ordinary searches, `index`, and `--reindex` start a background server on demand. One server per
-user, cache directory, and VisionGrep binary shares its loaded models and up to 1,024 text query
-embeddings across folders. It also retains up to 512 MiB of indexed image vectors and path bytes
-across recently searched folders. The server uses about 400–600 MiB for both loaded models and
-exits after 10 minutes without requests.
-Run `visiongrep server stop` to request shutdown. Active requests finish before the server exits.
-To run it in the foreground, use `visiongrep server run`.
+Searches, `index` and `--reindex` start a background server when they need one. There is one
+server per user, cache directory and visiongrep binary. It keeps both models loaded, remembers up
+to 1,024 text query embeddings across folders, and holds up to 512 MiB of image vectors and paths
+for recently searched folders. It uses about 400 to 600 MiB with both models loaded and exits
+after 10 minutes without requests. The same server can search other folders while an indexing
+job is running.
 
-Use `--no-server` to run a search or `index` in-process. Searches with `--no-cache` or
-`--verify-models` always run in-process. A search or indexing command also runs in-process if it
-cannot reach the server.
+`visiongrep server stop` asks it to shut down once active requests finish.
+`visiongrep server run` runs it in the foreground.
 
-`--timing` writes a JSON phase report to stderr, or to `--timing-file PATH`. A search served by the
-shared server reports the server's phases plus connection and socket transport time, and its
-`environment.execution` records `"mode": "shared_server"` and whether each model session was
-already loaded. Add `--no-server` to time an in-process run.
-When the folder is unchanged and the server can reuse an in-memory snapshot, it skips the SQLite
-vector-loading phase.
+`--no-server` runs a search or `index` in-process. Searches with `--no-cache` or
+`--verify-models` always run in-process, and so does any command that can't reach the server.
 
-For text searches, `environment.query_cache_state` reports `memory_hit` for the in-memory cache,
-`hit` for SQLite, `miss` when the text model runs, or `not_applicable` when no query
-embedding is needed. During ordinary searches, the server saves newly computed query embeddings
-to SQLite after sending the response, so the write is outside the timing report.
+`--timing` writes a JSON report of where the time went to stderr, or to `--timing-file PATH`. A
+search answered by the server reports the server's phases plus connection and socket transfer
+time, and `environment.execution` records `"mode": "shared_server"` and whether each model was
+already loaded. Add `--no-server` to time an in-process run. When the folder hasn't changed and
+the server still has it in memory, the SQLite vector-loading phase is skipped.
 
-## Index cache and reindexing
+For text searches, `environment.query_cache_state` is `memory_hit` for the in-memory cache, `hit`
+for SQLite, `miss` when the text model had to run, or `not_applicable` when no query embedding
+was needed. The server saves new query embeddings to SQLite after it has sent the response, so
+that write doesn't show up in the timing report.
 
-The default index is `.visiongrep.db` inside the searched directory. Repeated searches reuse
-unchanged image embeddings; modification time and file size determine which images need updating.
-Use `--index-path PATH` to choose another location, `--no-cache` to bypass the index, or `--reindex`
-to rebuild it before returning search results. A custom index belongs to one search root.
+## Index file and reindexing
 
-VisionGrep serializes access to each index using an exclusive lock on its sibling `.lock` file.
-This covers the full rebuild and database replacement during `--reindex`, including when other
-VisionGrep processes use the same index. The OS releases the lock when the request ends or the
-process exits. Leave the `.lock` file in place. Custom index paths may use symlinks. Hard-linked
-databases and names ending in `.lock` are rejected.
+By default the index is `.visiongrep.db` inside the searched folder. Unchanged images are reused
+between searches; an image is re-embedded when its modification time or size changes. Use
+`--index-path PATH` to keep the index somewhere else, `--no-cache` to skip it, or `--reindex` to
+rebuild it before searching. A custom index belongs to one search root.
+
+Each index has a sibling `.lock` file, and visiongrep holds an exclusive lock on it for the length
+of a request, including the full rebuild during `--reindex`. This also covers other visiongrep
+processes using the same index. Requests on the same index wait their turn, and stderr says so
+unless `--quiet` is set. The OS releases the lock when the request ends or the process exits.
+Leave the `.lock` file where it is. Custom index paths may be symlinks, but hard-linked databases
+and names ending in `.lock` are rejected.
 
 ## Development
 
@@ -225,8 +270,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=1
 ```
 
-The full test suite needs cached model artifacts. See [test setup and coverage](tests/README.md)
-for preparation instructions and [benchmarks](benchmarks/README.md) for performance measurements.
+The full test suite needs the models cached. See [test setup and coverage](tests/README.md) for
+how to prepare them, and [benchmarks](benchmarks/README.md) for performance measurements.
 
 ## Releasing
 
