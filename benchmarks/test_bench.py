@@ -3,11 +3,188 @@ import datetime as dt
 import io
 import json
 import math
+import os
+import shutil
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from benchmarks import aws, bench, calibration, fusion, multi_image, quality
+from benchmarks import agent_tokens, aws, bench, calibration, fusion, multi_image, quality
+
+
+class AgentTokenTests(unittest.TestCase):
+    def test_reviewed_tasks(self):
+        labels = {q['category']: set(q['relevant'])
+                  for q in bench.read(bench.HERE / 'corpora/quality-500.json')['queries']
+                  if q['kind'] == 'category'}
+        categories = {'buses': 'bus', 'cats': 'cat', 'hydrant': 'fire hydrant',
+                      'elephant': 'elephant', 'zebras': 'zebra', 'pizza': 'pizza',
+                      'tennis': 'tennis racket', 'skiing': 'skis'}
+        for name, category in categories.items():
+            task = agent_tokens.TASKS[name]
+            self.assertTrue(1 <= len(task.answers) <= 4)
+            self.assertTrue(task.answers <= {'photos/' + path for path in labels[category]})
+            self.assertTrue(task.prompt.endswith('{"paths": []}).'))
+        self.assertEqual(agent_tokens.TASKS['penguins'].answers, set())
+        self.assertTrue(agent_tokens.NOTES['C'].startswith(agent_tokens.NOTES['B']))
+        self.assertNotIn('contact-sheet', agent_tokens.NOTES['B'])
+
+    def test_subset_includes_all_answers(self):
+        rows = bench.inputs()
+        small = agent_tokens.subset(rows, 100)
+        self.assertEqual(small, agent_tokens.subset(rows, 100))
+        files = {'photos/' + row['file_name'] for row in small}
+        self.assertEqual(len(files), 100)
+        for task in agent_tokens.TASKS.values():
+            self.assertTrue(task.answers <= files)
+        self.assertEqual(agent_tokens.subset(rows, 500), rows)
+
+    def test_plans(self):
+        for count, reps, expected in [(2, 1, [2, 18, 18]), (3, 2, [3, 36, 36]), (9, 3, [9, 54, 54])]:
+            tasks = 'buses pizza tennis skiing cats hydrant elephant zebras penguins'.split()
+            argv = ['bench.py', 'agent-tokens', '--dry-run', '--tasks', *tasks, '--sizes', '100', '500',
+                    '--a-tasks', *tasks[:count], '--a-repetitions', '1', '--repetitions', str(reps)]
+            with patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(bench.main(), 0)
+            plan = out.getvalue()
+            self.assertEqual([plan.count(f'-{c}-') for c in 'ABC'], expected)
+            self.assertNotIn('-500-A-', plan)
+            if reps == 1:
+                self.assertEqual([s for s in plan.splitlines() if '-A-' in s],
+                                 ['buses-100-A-1', 'pizza-100-A-1'])
+
+    def test_codex_stream(self):
+        # Trimmed from the scripted pizza check. The hand-run pilot had no exec stream.
+        lines = r'''{"type":"thread.started","thread_id":"trial"}
+{"type":"item.completed","item":{"type":"command_execution","command":"/bin/zsh -c 'visiongrep pizza photos --json --top 36 --contact-sheet sheet.png'"}}
+{"type":"item.started","item":{"type":"tool_call","tool":"view_image"}}
+{"type":"item.completed","item":{"type":"tool_call","tool":"view_image"}}
+{"type":"item.completed","item":{"type":"tool_call","tool":"view_image"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"{\"paths\":[\"photos/000000173004.jpg\"]}","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":47457,"cached_input_tokens":43800,"cache_write_input_tokens":0,"output_tokens":224,"reasoning_output_tokens":0}}'''.splitlines()
+        messages = [{'input_tokens': i, 'total_tokens': n} for i, n in
+                    [(11492, 11610), (11691, 11735), (11922, 11968), (12352, 12368)]]
+        answers = agent_tokens.TASKS['pizza'].answers
+        last = '{"paths":["photos/000000173004.jpg"]}\n'
+        with patch.object(agent_tokens, 'codex_usage', return_value=('gpt-6-luna', messages)):
+            record = agent_tokens.parse_codex(lines, answers, Path('/work'), last)
+            missing = agent_tokens.parse_codex(lines[:-1], answers, Path('/work'), last)
+            mismatch = agent_tokens.parse_codex(lines, answers, Path('/work'), '{"paths":[]}')
+            lines[-2] = json.dumps({'type': 'item.completed', 'item': {
+                'type': 'agent_message', 'text': 'Unable to verify.'}})
+            invalid = agent_tokens.parse_codex(lines, answers, Path('/work'), 'Unable to verify.')
+        self.assertEqual(invalid['outcome'], 'invalid answer')
+        self.assertNotIn('precision', invalid)
+        self.assertEqual(missing['outcome'], 'error')
+        self.assertEqual(mismatch['outcome'], 'error')
+        self.assertEqual(record['outcome'], 'completed')
+        self.assertEqual((record['reads'], record['calls'], record['turns']), (2, 1, 4))
+        self.assertEqual((record['input_tokens'], record['cache_read_input_tokens']), (3657, 43800))
+        self.assertEqual((record['total'], record['above'], record['first_input']), (47681, 1713, 11492))
+
+    def test_pilot_overhead(self):
+        # Contact-sheet desktop pilot, including cached input in each call.
+        record = dict(total=89158, turn_tokens=[21525, 21759, 22392, 23482])
+        agent_tokens.overhead(record, 21384)
+        self.assertEqual(record['above'], 3622)
+
+    def test_codex_session_counters(self):
+        usage = {'input_tokens': 21384, 'cached_input_tokens': 21123, 'output_tokens': 141,
+                 'total_tokens': 21525}
+        events = [
+            {'type': 'turn_context', 'payload': {'model': 'gpt-6-luna'}},
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': None}},
+            {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {'last_token_usage': usage}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
+            folder = Path(tmp) / '.codex/sessions/2026/12/27'
+            folder.mkdir(parents=True)
+            (folder / 'rollout-test-id.jsonl').write_text('\n'.join(map(json.dumps, events)))
+            self.assertEqual(agent_tokens.codex_usage('id'), ('gpt-6-luna', [usage]))
+            self.assertEqual(agent_tokens.codex_usage('other'), (None, []))
+
+    def test_agent_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Path(tmp) / 'host'
+            host.mkdir()
+            for tool in ('visiongrep', 'python3', 'magick', 'cargo'):
+                (host / tool).touch(mode=0o755)
+            for condition in 'ABC':
+                root = Path(tmp) / condition
+                root.mkdir()
+                binary = root / 'visiongrep'
+                if condition != 'A':
+                    binary.touch(mode=0o755)
+                with patch.dict(os.environ, PATH=os.pathsep.join([str(host)] * 2)):
+                    env = agent_tokens.environment(root, condition)
+                found = shutil.which('visiongrep', path=env['PATH'])
+                self.assertEqual(found, None if condition == 'A' else str(binary))
+                for tool in ('python3', 'magick', 'cargo'):
+                    path = shutil.which(tool, path=env['PATH'])
+                    self.assertTrue(Path(path).samefile(host / tool))
+
+    def test_album_answers(self):
+        for task in agent_tokens.ALBUMS.values():
+            self.assertTrue(12 <= len(task.answers) <= 25)
+            self.assertEqual(len(task.answers), len(task.ids))
+
+    def test_timeout(self):
+        command = [sys.executable, '-c', 'import time; time.sleep(60)']
+        outcome, code = agent_tokens.execute(command, Path.cwd(), {}, '', .05, None, None)
+        self.assertEqual(outcome, 'timeout')
+        self.assertNotEqual(code, 0)
+
+    def test_score(self):
+        cwd = Path('/work')
+        answer = 'Done.\n{"paths":["./photos/a.jpg","/work/photos/a.jpg","other/b.jpg"]}'
+        self.assertEqual(agent_tokens.score(answer, {'photos/a.jpg', 'photos/b.jpg'}, cwd),
+                         {'precision': .5, 'recall': .5})
+        self.assertEqual(agent_tokens.score(answer, set(), cwd), {'none': 0})
+        self.assertEqual(agent_tokens.score('{"paths":[]}', set(), cwd), {'none': 1})
+        for invalid in ('', 'none', '{"paths":null}', '{"paths":[123]}', '{"paths":[]}\nextra'):
+            self.assertIsNone(agent_tokens.score(invalid, set(), cwd))
+
+    def test_stream(self):
+        def tool(name, **params):
+            return {'type': 'tool_use', 'name': name, 'input': params}
+        usage = dict(zip(agent_tokens.TOKENS, [100, 20, 30, 400]))
+        msg = {'id': 'one', 'model': 'served', 'usage': usage}
+        events = [
+            {'type': 'system'},
+            {'type': 'assistant', 'message': dict(msg, content=[tool('Read', file_path='sheet.PNG')])},
+            {'type': 'assistant', 'message': dict(msg, content=[
+                tool('Read', file_path='a.jpg'), tool('Read', file_path='notes.txt'),
+                tool('Bash', command='visiongrep dog photos; visiongrep cat photos')])},
+            {'type': 'result', 'subtype': 'success', 'result': '{"paths":[]}', 'usage': usage,
+             'total_cost_usd': .03, 'num_turns': 1, 'duration_ms': 950},
+        ]
+        record = agent_tokens.parse(map(json.dumps, events), set(), Path('/work'))
+        self.assertEqual(record['result'], events[-1])
+        self.assertEqual(record['model'], 'served')
+        self.assertEqual(record['turn_tokens'], [550])
+        self.assertEqual(record['total'], 550)
+        self.assertEqual(record['outcome'], 'completed')
+        self.assertEqual((record['reads'], record['calls'], record['tools']), (2, 2, 4))
+        self.assertEqual((record['usd'], record['turns'], record['duration_ms']), (.03, 1, 950))
+        for subtype, outcome in [('error_max_turns', 'turn cap'), ('error_max_budget_usd', 'budget cap'),
+                                 ('error_during_execution', 'error')]:
+            events[-1]['subtype'] = subtype
+            record = agent_tokens.parse(map(json.dumps, events), set(), Path('/work'))
+            self.assertEqual(record['outcome'], outcome)
+            self.assertNotIn('none', record)
+
+    def test_report_compares_only_shared_tasks(self):
+        records = {}
+        for task, condition, rep, total in [('buses', 'A', 1, 60), ('buses', 'C', 1, 10),
+                                            ('buses', 'C', 2, 30), ('cats', 'C', 1, 900)]:
+            records[agent_tokens.Trial(task, 100, condition, rep)] = dict(
+                task=task, total=total, outcome='completed', model='served', turn_tokens=[total],
+                precision=1, recall=.5)
+        report = agent_tokens.summary(records, 'test')
+        self.assertIn('20 [10–30]', report)
+        self.assertIn('All | A/C | 1 | 3.00× | 100.0%/50.0%/— (1/1) | 100.0%/50.0%/— (2/2)', report)
 
 
 class MultiImageTests(unittest.TestCase):

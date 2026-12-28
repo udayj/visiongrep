@@ -19,8 +19,9 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
-    from . import aws, calibration, fusion, multi_image, quality
+    from . import agent_tokens, aws, calibration, fusion, multi_image, quality
 else:
+    import agent_tokens
     import aws
     import calibration
     import fusion
@@ -414,6 +415,7 @@ def add_compare_flags(parser):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
+    agent_tokens.add_flags(sub.add_parser('agent-tokens'))
     sub.add_parser('prepare')
     p = sub.add_parser('compare')
     p.add_argument('ref')
@@ -449,6 +451,17 @@ def main():
     try:
         if args.action == 'prepare':
             prepare()
+        elif args.action == 'agent-tokens':
+            trials = agent_tokens.plan(args)
+            if args.dry_run:
+                for trial in trials:
+                    print(trial)
+                return 0
+            rows = inputs()
+            verify(rows)
+            auth = agent_tokens.authentication(args.agent)
+            sha = resolve('HEAD')
+            agent_tokens.run(trials, rows, CACHE, HERE, build(sha), sha, auth, args)
         elif args.action == 'compare':
             compare(args)
         elif args.action == 'quality':
