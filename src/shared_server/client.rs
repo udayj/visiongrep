@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::address::socket_path;
 use super::protocol::{Event, Request, Response, ResultItem, Target, write_line};
-use crate::application::{SearchRequest, resolve_root};
+use crate::application::{Candidates, SearchRequest, resolve_root};
 use crate::error::VisionGrepError;
 use crate::index::{IndexLocation, SearchRoot};
 use crate::ranking::{Ranking, SearchResult};
@@ -28,7 +28,11 @@ pub(crate) fn search(
 ) -> Result<Option<Ranking>, VisionGrepError> {
     // Validate locally first so errors name the user's paths and an invalid request starts no server.
     let validation_started = timing.start();
-    let (root, target) = resolve_target(request.path(), request.index_path())?;
+    // can_use_server() already excludes lists. None tells the caller to run in-process.
+    let Candidates::Directory(path) = request.candidates() else {
+        return Ok(None);
+    };
+    let (root, target) = resolve_target(path, request.index_path())?;
     let query = request.query().resolve()?.into();
     timing.record(Phase::PathValidationCanonicalization, validation_started);
     let connection_started = timing.start();
@@ -273,7 +277,7 @@ mod tests {
         std::fs::create_dir(&query).unwrap();
         let request = SearchRequest::new(
             Query::Image(query.clone().into()),
-            directory.path().to_owned(),
+            Candidates::Directory(directory.path().to_owned()),
             std::num::NonZeroUsize::MIN,
             crate::ranking::Thresholds::default(),
             CacheMode::Use,

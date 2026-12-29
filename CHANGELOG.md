@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking change.** Pass the directory with `--dir DIR` or `-d DIR` for searches and
+  `visiongrep index`. The only positional search argument is the text query.
+- Use `--files0-from FILE` or `--files0-from -` to rank a NUL-separated list of paths from
+  a file or stdin. List searches re-embed images in-process without reading or writing an index.
+
 ## 0.6.1
 
 - Give `--image` up to eight times for "more like these", alone or with a text query. Results

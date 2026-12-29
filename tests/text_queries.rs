@@ -68,7 +68,7 @@ impl Fixture {
 
     fn text_command(&self, query: &str) -> Command {
         let mut command = self.command();
-        command.arg(query).arg(&self.corpus);
+        command.arg(query).arg("--dir").arg(&self.corpus);
         command
     }
 
@@ -213,6 +213,7 @@ fn text_query_without_index_or_models_downloads_and_caches_artifacts() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_visiongrep"));
     command
         .arg(QUERY)
+        .arg("--dir")
         .arg(&fixture.corpus)
         .env("XDG_CACHE_HOME", &fixture.cache);
     let fresh = fixture.run_search(command, &[]);
@@ -254,6 +255,7 @@ fn index_command_prepares_images_and_models_so_the_first_search_only_embeds_text
     let output = fixture
         .command()
         .arg("index")
+        .arg("--dir")
         .arg(&fixture.corpus)
         .output()
         .unwrap();
@@ -279,6 +281,7 @@ fn index_command_prepares_images_and_models_so_the_first_search_only_embeds_text
     let quiet = fixture
         .command()
         .args(["index", "--quiet"])
+        .arg("--dir")
         .arg(&fixture.corpus)
         .output()
         .unwrap();
@@ -690,6 +693,7 @@ fn missing_or_non_directory_search_roots_are_operational_errors() {
         let output = fixture
             .command()
             .arg(QUERY)
+            .arg("--dir")
             .arg(path)
             .arg("--json")
             .output()
@@ -716,6 +720,7 @@ fn invalid_image_queries_are_operational_errors_even_for_empty_corpus() {
                 .command()
                 .arg("--image")
                 .arg(&query)
+                .arg("--dir")
                 .arg(&fixture.corpus)
                 .arg("--json")
                 .args(mode)
@@ -775,6 +780,7 @@ fn external_index_rejects_a_different_search_root() {
     let output = fixture
         .command()
         .arg(QUERY)
+        .arg("--dir")
         .arg(&other)
         .args(["--json", "--index-path", "external.db"])
         .output()

@@ -168,7 +168,7 @@ input[type=number]{font:13px var(--mono);width:96px;padding:4px 6px;border:1.5px
 <div class="wrap">
 <header>
   <h1>VisionGrep <span>field map</span></h1>
-  <p>How a query like <code>visiongrep "a dog on a beach" ./photos</code> travels through the crate: argument parsing, the auto-started shared server, the SQLite index, CLIP inference with ONNX Runtime, and top-K ranking. Click any box for its responsibilities and invariants, pick a pathway to trace it step by step, and try the algorithms further down.</p>
+  <p>How a query like <code>visiongrep "a dog on a beach" --dir ./photos</code> travels through the crate: argument parsing, the auto-started shared server, the SQLite index, CLIP inference with ONNX Runtime, and top-K ranking. Click any box for its responsibilities and invariants, pick a pathway to trace it step by step, and try the algorithms further down.</p>
   <div class="meta">visiongrep 0.4.2 · branch refactor/shared-server · ~9.8k lines of Rust across 28 files</div>
 </header>
 
@@ -365,14 +365,14 @@ const A = 30, B = 290, C = 560, D = 840, E = 1080;
 const N = [
   { id: "caller", L: "ext", x: A, y: 30, w: 200, h: 70, dashed: true, t: "You · script · agent", s: ["a shell command"],
     what: "Anyone running the binary: a person, a shell pipeline, or a coding agent. VisionGrep treats its CLI as an API: stable stdout formats and meaningful exit codes.",
-    rows: [["Typical", "<code>visiongrep \"sunset\" ./photos --json --top 10</code>"], ["Formats", "text (score⇥path), <code>--json</code>, <code>--paths-only</code>, <code>-0</code> (NUL-separated)"]] },
+    rows: [["Typical", "<code>visiongrep \"sunset\" --dir ./photos --json --top 10</code>"], ["Formats", "text (score⇥path), <code>--json</code>, <code>--paths-only</code>, <code>-0</code> (NUL-separated)"]] },
   { id: "main", L: "cli", x: A, y: 150, w: 200, h: 90, t: "main.rs · run()", s: ["parse → route → exit"], file: "src/main.rs",
     what: "Process entry. Parses arguments, picks a route (shared server, in-process, index, server run/stop), writes results and is the only place that calls process::exit.",
-    rows: [["Exit codes", "0 matches · 1 searched but nothing ≥ threshold · 2 operational or argument error"], ["Server route", "Taken unless <code>--no-server</code>, <code>--no-cache</code> or <code>--verify-models</code>. If the server can't be reached before it answers, the search reruns in-process."], ["Broken pipe", "<code>preserve_status_on_broken_pipe</code>: a reader closing early keeps the found / not-found status"]] },
+    rows: [["Exit codes", "0 matches · 1 searched but nothing ≥ threshold · 2 operational or argument error"], ["Server route", "Taken unless <code>--files0-from</code>, <code>--no-server</code>, <code>--no-cache</code> or <code>--verify-models</code>. If the server can't be reached before it answers, the search reruns in-process."], ["Broken pipe", "<code>preserve_status_on_broken_pipe</code>: a reader closing early keeps the found / not-found status"]] },
   { id: "args", L: "cli", x: A, y: 290, w: 200, h: 70, t: "cli/args.rs", s: ["clap derive → Command"], file: "src/cli/args.rs",
     what: "Typed clap parsing into a Command: a SearchRequest plus output format, quiet flag and timing destination.",
-    rows: [["Validates", "A text query, <code>--image</code>, or both; non-blank text; <code>--threshold</code> as <code>SimilarityThreshold</code> in [-1, 1], setting both the text and image thresholds, top as <code>NonZeroUsize</code>, <code>--reindex</code> ⟂ <code>--no-cache</code>, <code>-0</code> needs <code>--paths-only</code>"], ["Paths", "<code>OsString</code> throughout, so non-UTF-8 image paths survive"], ["Quirk", "A subcommand word can still be a literal query, e.g. <code>visiongrep index ./photos</code> versus <code>visiongrep -- index ./photos</code>"]] },
-  { id: "indexCmd", L: "cli", x: A, y: 410, w: 200, h: 76, t: "cli/index.rs", s: ["visiongrep index DIR"], file: "src/cli/index.rs",
+    rows: [["Validates", "A text query, <code>--image</code>, or both; non-blank text; <code>--threshold</code> as <code>SimilarityThreshold</code> in [-1, 1], setting both the text and image thresholds, top as <code>NonZeroUsize</code>, <code>--reindex</code> ⟂ <code>--no-cache</code>, exactly one of <code>--dir</code> or <code>--files0-from</code>"], ["Paths", "<code>OsString</code> throughout, so non-UTF-8 image paths survive"], ["Quirk", "A subcommand word can still be a literal query, e.g. <code>visiongrep index --dir ./photos</code> versus <code>visiongrep --dir ./photos -- index</code>"]] },
+  { id: "indexCmd", L: "cli", x: A, y: 410, w: 200, h: 76, t: "cli/index.rs", s: ["visiongrep index --dir DIR"], file: "src/cli/index.rs",
     what: "Prepares a folder ahead of time: downloads models, embeds new or changed images, and warms both optimized graphs, without running a query.",
     rows: [["Route", "<code>shared_server::index</code>, else <code>prepare_index</code> in-process"], ["Output", "Nothing on stdout. Prints \"Indexed N images in DIR; searches are ready\" on stderr"], ["Resumable", "Commits every 256 images, so rerunning continues where it stopped"]] },
   { id: "terminal", L: "cli", x: A, y: 600, w: 200, h: 96, t: "cli/terminal.rs", s: ["stdout: results", "stderr: progress"], file: "src/cli/terminal.rs",
@@ -458,7 +458,7 @@ function route(e) {
 const EDGES = [
   { id: "call", f: "caller", t: "main", fs: "b", ts: "t", l: "runs" },
   { id: "parse", f: "main", t: "args", fs: "b", ts: "t", l: "parse_cli" },
-  { id: "idx", f: "main", t: "indexCmd", p: [[30, 200], [14, 200], [14, 448], [30, 448]], l: "index DIR", lp: [72, 396] },
+  { id: "idx", f: "main", t: "indexCmd", p: [[30, 200], [14, 200], [14, 448], [30, 448]], l: "index --dir DIR", lp: [72, 396] },
   { id: "try", f: "main", t: "socketClient", fs: "r", ff: .25, ts: "l", tf: .6, mx: 258, l: "try server" , lp: [236, 150]},
   { id: "idxsock", f: "indexCmd", t: "socketClient", p: [[230, 430], [242, 430], [242, 110], [290, 110]], l: "" },
   { id: "sock", f: "socketClient", t: "socketServer", fs: "b", ts: "t", l: "JSON line ⇅ unix socket", lp: [395, 166] },
@@ -490,7 +490,7 @@ const edgeById = Object.fromEntries(EDGES.map(e => [e.id, e]));
 
 // ---------- pathways ----------
 const P = [
-  { id: "warm", name: "Text search, warm", cmd: 'visiongrep "a dog on a beach" ./photos', steps: [
+  { id: "warm", name: "Text search, warm", cmd: 'visiongrep "a dog on a beach" --dir ./photos', steps: [
     ["call", "clap parses a text query with top 5 and threshold 0.25."],
     ["try", "It uses the cache with fast verification, so main tries the shared server first."],
     ["sock", "The client connects to cache/run/<hash>.sock and writes one JSON line with root and index as raw bytes."],
@@ -503,7 +503,7 @@ const P = [
     ["rank", "Ranker dots the query with every image and keeps the top 5 in a bounded heap."],
     ["out", "Results return over the socket and Terminal writes score⇥path. Exit 0, or 1 if nothing passed 0.25."],
   ]},
-  { id: "cold", name: "First run ever", cmd: 'visiongrep "a dog on a beach" ./photos   # empty cache', steps: [
+  { id: "cold", name: "First run ever", cmd: 'visiongrep "a dog on a beach" --dir ./photos   # empty cache', steps: [
     ["call", "No models, no index, no server yet."],
     ["try", "connect fails with no listener, so the client spawns `visiongrep server run` and polls for up to 2 s."],
     ["sock", "The new server binds the socket and accepts. Its text preload does nothing because the artifacts aren't verified yet."],
@@ -528,7 +528,7 @@ const P = [
     ["out", "Results go to stdout after the server replies."],
     ["qstore", "After replying, the connection thread saves the text embedding in SQLite and releases the index lock."],
   ]},
-  { id: "image", name: "Image query", cmd: "visiongrep --image ./photos/beach/dog.jpg ./photos", steps: [
+  { id: "image", name: "Image query", cmd: "visiongrep --image ./photos/beach/dog.jpg --dir ./photos", steps: [
     ["call", "One to eight --image files give Query::Image(References)."],
     ["try", "The client canonicalizes the image path first, so a relative path still works on the server."],
     ["sock", "The query travels as protocol::Query::Image(absolute path bytes)."],
@@ -540,7 +540,7 @@ const P = [
     ["rank", "Rank the remaining images."],
     ["out", "The query image itself never appears in the results."],
   ]},
-  { id: "index", name: "visiongrep index", cmd: "visiongrep index ./photos", steps: [
+  { id: "index", name: "visiongrep index", cmd: "visiongrep index --dir ./photos", steps: [
     ["idx", "The index subcommand. Nothing will be written to stdout."],
     ["idxsock", "shared_server::index sends Request::Index(target) to the shared server, starting it if needed."],
     ["sock", "Progress events stream back and Terminal draws them on stderr."],
@@ -553,7 +553,7 @@ const P = [
     ["idxlocal", "If the server can't be reached: the same prepare_index runs in-process."],
     [null, "stderr: \"Indexed N images in ./photos; searches are ready\". Exit 0.", ["terminal"]],
   ]},
-  { id: "reindex", name: "--reindex", cmd: 'visiongrep "sunset" ./photos --reindex', steps: [
+  { id: "reindex", name: "--reindex", cmd: 'visiongrep "sunset" --dir ./photos --reindex', steps: [
     ["call", "CacheMode::Reindex. Allowed through the server."],
     ["sock", "Sent with reindex: true."],
     ["srvapp", "search_cached sees Reindex."],
@@ -566,7 +566,7 @@ const P = [
     [null, "install(): PRAGMA quick_check, then an atomic rename over the active DB. On any error the staged file is dropped and the old index is unchanged.", ["store"]],
     ["out", "Results printed."],
   ]},
-  { id: "nocache", name: "--no-cache", cmd: 'visiongrep "sunset" ./photos --no-cache', steps: [
+  { id: "nocache", name: "--no-cache", cmd: 'visiongrep "sunset" --dir ./photos --no-cache', steps: [
     ["call", "CacheMode::Disabled, so can_use_server() is false."],
     ["inproc", "search_with_models runs inside this process with Models::new (Search lifetime)."],
     ["scan", "Discover every image."],

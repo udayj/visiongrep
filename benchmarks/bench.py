@@ -2,6 +2,7 @@
 """Fresh, paired comparisons of two VisionGrep commits."""
 import argparse
 import datetime
+import functools
 import hashlib
 import json
 import math
@@ -170,9 +171,16 @@ def stage(root, binary, rows):
     return {'root': root, 'images': images, 'index': root / 'index.db', 'external': external, 'env': env, 'binary': binary, 'rows': rows}
 
 
+@functools.cache
+def directory_flags(binary):
+    """Older release tags take a positional directory. Probe outside the timed run."""
+    help_text = subprocess.check_output([str(binary), '--help'])
+    return ('--dir',) if b'--dir' in help_text else ()
+
+
 def command(state, query=TEXT, image=None, top=10):
     query_args = ['--image', str(image)] if image else [query]
-    return [str(state['binary']), *query_args, str(state['images']),
+    return [str(state['binary']), *query_args, *directory_flags(state['binary']), str(state['images']),
             '--top', str(top), '--threshold', '-1', '--json', '--quiet',
             '--index-path', str(state['index'])]
 

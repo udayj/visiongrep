@@ -14,31 +14,42 @@ https://github.com/udayj/visiongrep. Don't install it without asking.
 
 ## Searching
 
+Use `--dir` (or `-d`) for the directory in both search and index commands. The only
+positional search argument is the text query.
+
+```text
+visiongrep [OPTIONS] <QUERY> --dir <DIR>
+visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>
+visiongrep [OPTIONS] <QUERY> --files0-from <FILE>
+visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>
+visiongrep index --dir <DIR> [OPTIONS]
+```
+
 ```sh
 # By description
-visiongrep "a dog on a beach" DIR --json --top 10
+visiongrep "a dog on a beach" --dir DIR --json --top 10
 
 # By example: images that look like this one (the reference itself is left out)
-visiongrep --image ref.jpg DIR --json
+visiongrep --image ref.jpg --dir DIR --json
 
 # More like these: up to eight references
-visiongrep --image a.jpg --image b.jpg --image c.jpg DIR --json
+visiongrep --image a.jpg --image b.jpg --image c.jpg --dir DIR --json
 
 # Like this, but different in one way
-visiongrep "at night" --image ref.jpg DIR --json
+visiongrep "at night" --image ref.jpg --dir DIR --json
 ```
 
 Put everything you want into one description, such as "red bicycle leaning on a brick wall",
 rather than running separate queries for "red bicycle" and "brick wall".
 
 If the query is also a subcommand name (`index`, `server`), put an option first:
-`visiongrep --top 5 server DIR`.
+`visiongrep --top 5 server --dir DIR`.
 
 ## First use of a folder
 
 The first search of a folder embeds every image, and may also download about 375 MB of models.
 For a few thousand photos that takes minutes. If the folder hasn't been searched before, run
-`visiongrep index DIR` first with a long timeout, ten minutes or more. If it gets cut off,
+`visiongrep index --dir DIR` first with a long timeout, ten minutes or more. If it gets cut off,
 run the same command again and it carries on from where it stopped. After that a search takes
 under a second.
 
@@ -80,6 +91,20 @@ Don't open or scan images one by one to double-check.
 candidates to look at, not when you need to know whether something is there.
 
 Exit code 2 is an error: a bad argument, a missing folder, a failed model download. Read stderr.
+
+## Search selected files
+
+Replace `--dir DIR` with `--files0-from -` for NUL-separated paths on stdin or
+`--files0-from list.bin` for a saved list. Relative paths use the current working directory.
+List mode skips the index and re-embeds every image on every run. Prefer a directory for
+repeated searches over the same files.
+
+```sh
+fd -e jpg --changed-within 30d -0 . ./photos | visiongrep "outdoor portraits" --files0-from - --json
+git ls-files -z -- '*.png' | visiongrep "settings screen" --files0-from - --json
+fd -e jpg -0 . ./photos | visiongrep "people" --files0-from - --top 100 -0 |
+  visiongrep "outdoor portraits" --files0-from - --top 10 --json
+```
 
 ## Passing results on
 

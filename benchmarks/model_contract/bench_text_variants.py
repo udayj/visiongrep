@@ -75,7 +75,7 @@ def stage(root, binary):
 
 
 def search(variant, images, query, *extra):
-    command = [str(variant["binary"]), query, str(images), "--json", "--quiet", "--top", "5",
+    command = [str(variant["binary"]), query, "--dir", str(images), "--json", "--quiet", "--top", "5",
                "--index-path", str(variant["root"] / "index.db"), *extra]
     started = time.perf_counter()
     child = subprocess.Popen(command, env=variant["env"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)

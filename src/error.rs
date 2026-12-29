@@ -216,6 +216,30 @@ pub(crate) enum VisionGrepError {
         source: std::io::Error,
     },
 
+    #[error("failed to read --files0-from {path}: {source}")]
+    FileListRead {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("empty path at entry {entry} in --files0-from {path}")]
+    EmptyFileListEntry { path: PathBuf, entry: usize },
+
+    #[error("failed to resolve listed file {path}: {source}")]
+    ListedFileResolve {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    // Only a bug in list handling can produce a ranked path absent from the list.
+    #[error("no supplied path for ranked image {path}")]
+    MissingListedPath { path: PathBuf },
+
+    #[error("listed path is not a regular file: {path}")]
+    ListedPathNotFile { path: PathBuf },
+
     #[error("search path does not exist: {path}")]
     SearchPathMissing { path: PathBuf },
 
