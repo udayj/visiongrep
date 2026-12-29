@@ -124,6 +124,8 @@ visiongrep [OPTIONS] <QUERY> --dir <DIR>
 visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>
 visiongrep [OPTIONS] <QUERY> --files0-from <FILE>
 visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>
+visiongrep [OPTIONS] <QUERY> --dir <DIR> --files0-from <FILE>
+visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR> --files0-from <FILE>
 visiongrep index --dir <DIR> [OPTIONS]
 ```
 
@@ -152,10 +154,11 @@ while similar images usually score about 0.6 or higher.
 
 ### Search a file list with `--files0-from`
 
-Use `--files0-from list.bin` in place of `--dir` to rank NUL-separated paths, or
+Use `--files0-from list.bin` to rank NUL-separated paths, or
 `--files0-from -` to read them from stdin. Use `-0` to pass matches to another search.
 
 ```sh
+fd -0 -t f --changed-within 30d . ./photos | visiongrep "sunset" -d ./photos --files0-from - --json
 fd -e jpg --changed-within 30d -0 . ./photos | visiongrep "outdoor portraits" --files0-from - --json
 git ls-files -z -- '*.png' | visiongrep "settings screen" --files0-from - --json
 fd -e jpg -0 . ./photos | visiongrep "people" --files0-from - --top 100 -0 |
@@ -166,8 +169,9 @@ Relative paths start in the current working directory. If several paths resolve 
 file, the first spelling appears in results. Missing files, directories and empty entries are
 errors. Unsupported extensions are skipped.
 
-List searches run in-process without reading or writing an index. They re-embed every listed
-image on every run. For repeated searches over the same files, use the directory form.
+List searches run in-process. Without `-d`, they re-embed every listed image on every run.
+Add `-d DIR` to reuse and update DIR's index for faster repeat searches. Every path must
+resolve inside DIR. Only listed images are ranked. A full directory search cleans up deleted files.
 
 ### Several reference images
 

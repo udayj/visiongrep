@@ -291,6 +291,46 @@ fn index_command_prepares_images_and_models_so_the_first_search_only_embeds_text
 }
 
 #[test]
+fn indexed_list_search_updates_only_listed_images_and_keeps_unlisted_rows() {
+    let fixture = Fixture::with_models();
+    fixture.search(QUERY, &[]);
+    let original = indexed_images(&fixture.index());
+    let new = fixture.corpus.join("green.png");
+    write_image(&new, Rgb([20, 240, 30]));
+    let list = fixture.scratch.path().join("list.bin");
+    let mut paths = new.as_os_str().as_bytes().to_vec();
+    paths.push(0);
+    fs::write(&list, &paths).unwrap();
+    let search = || fixture.search("green", &["--files0-from", "list.bin"]);
+    let first = search();
+    first.assert_paths(std::slice::from_ref(&new));
+    first.assert_inference(1, 1);
+    let updated = indexed_images(&fixture.index());
+    assert_eq!(updated.len(), 3);
+    assert_eq!(updated[0].path, b"green.png");
+    assert_eq!(updated[1..], original);
+
+    fs::remove_file(fixture.corpus.join("red.png")).unwrap();
+    let second = search();
+    second.assert_paths(std::slice::from_ref(&new));
+    second.assert_inference(0, 0);
+    assert_eq!(indexed_images(&fixture.index()), updated);
+
+    let blue = fixture.corpus.join("nested/blue.png");
+    fs::write(&blue, b"corrupt").unwrap();
+    paths.extend_from_slice(blue.as_os_str().as_bytes());
+    paths.push(0);
+    fs::write(list, paths).unwrap();
+    // A listed image that changed and no longer decodes loses its row, as in a directory search.
+    search().assert_paths(&[new]);
+    let without_blue: Vec<_> = updated
+        .into_iter()
+        .filter(|image| image.path != b"nested/blue.png")
+        .collect();
+    assert_eq!(indexed_images(&fixture.index()), without_blue);
+}
+
+#[test]
 fn text_query_with_index_reuses_images_and_caches_each_query() {
     let fixture = Fixture::with_models();
     let fresh = fixture.search(QUERY, &[]);

@@ -22,6 +22,8 @@ visiongrep [OPTIONS] <QUERY> --dir <DIR>
 visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>
 visiongrep [OPTIONS] <QUERY> --files0-from <FILE>
 visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>
+visiongrep [OPTIONS] <QUERY> --dir <DIR> --files0-from <FILE>
+visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR> --files0-from <FILE>
 visiongrep index --dir <DIR> [OPTIONS]
 ```
 
@@ -94,12 +96,14 @@ Exit code 2 is an error: a bad argument, a missing folder, a failed model downlo
 
 ## Search selected files
 
-Replace `--dir DIR` with `--files0-from -` for NUL-separated paths on stdin or
+Use `--files0-from -` for NUL-separated paths on stdin or
 `--files0-from list.bin` for a saved list. Relative paths use the current working directory.
-List mode skips the index and re-embeds every image on every run. Prefer a directory for
-repeated searches over the same files.
+Without `-d`, each run re-embeds every listed image. Whenever all files resolve inside one
+folder and you expect to run more than one query, add `-d DIR`. This reuses and updates the
+folder's index for faster repeat searches while ranking only the listed files.
 
 ```sh
+fd -0 -t f --changed-within 30d . ./photos | visiongrep "sunset" -d ./photos --files0-from - --json
 fd -e jpg --changed-within 30d -0 . ./photos | visiongrep "outdoor portraits" --files0-from - --json
 git ls-files -z -- '*.png' | visiongrep "settings screen" --files0-from - --json
 fd -e jpg -0 . ./photos | visiongrep "people" --files0-from - --top 100 -0 |

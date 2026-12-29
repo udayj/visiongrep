@@ -219,6 +219,10 @@ impl ImageIndex {
         )
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Applies the stale portion of a previously computed reconciliation plan atomically.
     pub(crate) fn apply_reconciliation(
         &mut self,
@@ -958,6 +962,41 @@ mod tests {
 
         assert!(index.load_snapshot(Path::new("")).unwrap().is_empty());
         assert_eq!(plan.missing().len(), 1);
+    }
+
+    #[test]
+    fn plan_without_deletions_keeps_new_and_changed_files() {
+        let mut index = ImageIndex::in_memory().unwrap();
+        let mut changed = image_file("b.jpg".into());
+        insert(&mut index, &image_file("a.jpg".into()));
+        insert(&mut index, &changed);
+        changed.size += 1;
+        let files = [changed, image_file("c.jpg".into())];
+        let snapshot = index.load_snapshot(Path::new("")).unwrap();
+        let plan = snapshot.plan_reconciliation(&files);
+        assert_eq!(plan.stale_paths, [Path::new("a.jpg")]);
+        let plan = plan.without_deletions();
+        assert!(plan.stale_paths.is_empty());
+        assert_eq!(
+            plan.missing()
+                .iter()
+                .map(ImageFile::path_bytes)
+                .collect::<Vec<_>>(),
+            [b"b.jpg", b"c.jpg"]
+        );
+    }
+
+    #[test]
+    fn subset_preserves_list_order_and_skips_files_without_rows() {
+        let mut snapshot = IndexSnapshot::default();
+        for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+            snapshot.push(image_file(name.into()), &embedding());
+        }
+        let files = ["d.jpg", "a.jpg", "e.jpg"].map(|name| image_file(name.into()));
+        let subset = snapshot.subset(&files);
+        assert_eq!(subset.len(), 2);
+        assert_eq!(subset.relative_path(0), Path::new("d.jpg"));
+        assert_eq!(subset.relative_path(1), Path::new("a.jpg"));
     }
 
     #[test]

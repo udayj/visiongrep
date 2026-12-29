@@ -15,17 +15,20 @@ use crate::timing::TimingDestination;
     version,
     // Not required here: into_command reports a missing source after a stray positional, which
     // usually means a directory given the old way.
-    group = ArgGroup::new("source").args(["dir", "files0_from"]).multiple(false),
+    group = ArgGroup::new("source").args(["dir", "files0_from"]).multiple(true),
     group = ArgGroup::new("search").args(["query", "image"]).required(true).multiple(true),
     override_usage = "visiongrep [OPTIONS] <QUERY> --dir <DIR>
        visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>
        visiongrep [OPTIONS] <QUERY> --files0-from <FILE>
        visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>
+       visiongrep [OPTIONS] <QUERY> --dir <DIR> --files0-from <FILE>
+       visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR> --files0-from <FILE>
        visiongrep index --dir <DIR> [OPTIONS]",
     after_help = r#"Examples:
   visiongrep "red car" --dir ./photos
   visiongrep --image ref.jpg --dir ./photos
   visiongrep "at night" --image ref.jpg -d ./photos
+  fd -0 -t f --changed-within 30d . ./photos | visiongrep "sunset" -d ./photos --files0-from -
   fd -0 -t f . ./photos | visiongrep "sunset" --files0-from -
   visiongrep "people" -d ./photos -0 | visiongrep "at night" --files0-from - --json
   visiongrep index --dir ./photos"#,
@@ -54,7 +57,11 @@ pub(crate) struct Cli {
     )]
     image: Option<Vec<PathBuf>>,
 
-    #[arg(short = 'd', long, help = "Directory to search recursively")]
+    #[arg(
+        short = 'd',
+        long,
+        help = "Directory to search recursively or use as the index root for a file list"
+    )]
     dir: Option<PathBuf>,
 
     #[arg(hide = true)]
@@ -63,8 +70,8 @@ pub(crate) struct Cli {
     #[arg(
         long,
         value_name = "FILE",
-        conflicts_with_all = ["index_path", "reindex", "no_cache"],
-        help = "Search NUL-separated paths from FILE (- for stdin) in-process without an index"
+        conflicts_with_all = ["reindex", "no_cache"],
+        help = "Search NUL-separated paths from FILE (- for stdin) in-process. Add --dir to reuse and update its index"
     )]
     files0_from: Option<PathBuf>,
 
@@ -121,6 +128,7 @@ pub(crate) struct Cli {
 
     #[arg(
         long = "index-path",
+        requires = "dir",
         value_name = "PATH",
         conflicts_with = "no_cache",
         help = "Store the index at PATH instead of inside the searched directory"
@@ -267,17 +275,11 @@ impl Cli {
         };
         let candidates = match (self.dir, self.files0_from) {
             (Some(dir), None) => Candidates::Directory(dir),
-            (None, Some(list)) => Candidates::FileList(list),
+            (dir, Some(list)) => Candidates::FileList { list, dir },
             (None, None) => {
                 return Err(Self::command().error(
                     ErrorKind::MissingRequiredArgument,
                     "provide --dir DIR or --files0-from FILE",
-                ));
-            }
-            (Some(_), Some(_)) => {
-                return Err(Self::command().error(
-                    ErrorKind::ArgumentConflict,
-                    "--dir and --files0-from cannot be used together",
                 ));
             }
         };
@@ -357,20 +359,44 @@ mod tests {
     }
 
     #[test]
-    fn list_searches_conflict_with_cache_options() {
-        for extra in [
-            vec!["--index-path", "index.db"],
-            vec!["--reindex"],
-            vec!["--no-cache"],
-        ] {
-            let args = ["visiongrep", "q"]
-                .into_iter()
-                .chain(extra)
-                .chain(["--files0-from", "-"]);
+    fn list_cache_options_require_a_directory_and_incremental_updates() {
+        let error = command_error(&["q", "--files0-from", "-", "--index-path", "index.db"]);
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--dir"));
+        for flag in ["--reindex", "--no-cache"] {
+            for dir in [vec![], vec!["-d", "."]] {
+                let mut args = vec!["q", "--files0-from", "-", flag];
+                args.extend(dir);
+                assert_eq!(command_error(&args).kind(), ErrorKind::ArgumentConflict);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_lists_run_in_process() {
+        for query in [vec!["q"], vec!["--image", "ref.jpg"]] {
+            let args = ["visiongrep"].into_iter().chain(query).chain([
+                "--dir",
+                "photos",
+                "--files0-from",
+                "-",
+                "--index-path",
+                "index.db",
+            ]);
+            let request = Cli::try_parse_from(args)
+                .unwrap()
+                .into_command()
+                .unwrap()
+                .request;
             assert_eq!(
-                Cli::try_parse_from(args).unwrap_err().kind(),
-                ErrorKind::ArgumentConflict
+                request.candidates(),
+                &Candidates::FileList {
+                    list: "-".into(),
+                    dir: Some("photos".into()),
+                }
             );
+            assert_eq!(request.index_path(), Some(std::path::Path::new("index.db")));
+            assert!(!request.can_use_server());
         }
     }
 
@@ -540,6 +566,8 @@ mod tests {
             "visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>",
             "visiongrep [OPTIONS] <QUERY> --files0-from <FILE>",
             "visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>",
+            "visiongrep [OPTIONS] <QUERY> --dir <DIR> --files0-from <FILE>",
+            "visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR> --files0-from <FILE>",
             "visiongrep index --dir <DIR> [OPTIONS]",
         ] {
             assert!(usage.contains(form), "{usage}");
@@ -554,7 +582,10 @@ mod tests {
             image: image(),
         };
         let dir = || Candidates::Directory(".".into());
-        let list = || Candidates::FileList("-".into());
+        let list = || Candidates::FileList {
+            list: "-".into(),
+            dir: None,
+        };
         for (args, query, candidates) in [
             (
                 vec!["--image", "ref.jpg", ".", "--files0-from", "-"],
@@ -582,7 +613,10 @@ mod tests {
             (
                 vec![".", "--files0-from", "list.bin"],
                 Query::Text(".".into()),
-                Candidates::FileList("list.bin".into()),
+                Candidates::FileList {
+                    list: "list.bin".into(),
+                    dir: None,
+                },
             ),
             (
                 vec!["--image", "ref.jpg", "--files0-from", "-"],
@@ -615,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn search_requires_a_query_and_exactly_one_source() {
+    fn search_requires_a_query_and_at_least_one_source() {
         for (args, phrase) in [
             (vec![], "required"),
             (vec!["--dir", "."], "required"),
@@ -630,8 +664,6 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
             assert!(error.to_string().contains(phrase), "{error}");
         }
-        let error = command_error(&["q", "--dir", ".", "--files0-from", "-"]);
-        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]
