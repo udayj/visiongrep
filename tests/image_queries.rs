@@ -42,6 +42,7 @@ fn search_image(
         .arg("--no-server")
         .arg("--image")
         .arg(query)
+        .arg("--dir")
         .arg(corpus)
         .args([
             "--quiet",
@@ -208,6 +209,7 @@ fn image_query_end_to_end() {
     let failed_reindex = command
         .arg("--image")
         .arg(&external)
+        .arg("--dir")
         .arg(&corpus)
         .args(["--no-server", "--quiet", "--json", "--reindex"])
         .env("XDG_CACHE_HOME", &cache)
@@ -247,7 +249,7 @@ fn image_query_end_to_end() {
         .current_dir(&corpus)
         .env("XDG_CACHE_HOME", &cache)
         .args(["--no-server", "--quiet", "--json"])
-        .args(["--image", "query.png", "."]);
+        .args(["--image", "query.png", "--dir", "."]);
     let default = command.output().unwrap();
     assert_eq!(default.status.code(), Some(1));
     assert_eq!(default.stdout, b"[]\n");

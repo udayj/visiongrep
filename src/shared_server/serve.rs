@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use super::address::{bind, socket_path};
 use super::protocol::{self, Request, Response, ResultItem, write_line};
 use crate::application::{
-    CacheMode, PendingQueryWrite, Query, SearchEvent, SearchRequest, SnapshotCache, prepare_index,
-    search_with_models,
+    CacheMode, Candidates, PendingQueryWrite, Query, SearchEvent, SearchRequest, SnapshotCache,
+    prepare_index, search_with_models,
 };
 use crate::error::VisionGrepError;
 use crate::model::{ArtifactVerification, Models, SessionLifetime};
@@ -248,7 +248,7 @@ fn execute(
             let (root, index) = target.into_paths()?;
             let request = SearchRequest::new(
                 query,
-                root,
+                Candidates::Directory(root.clone()),
                 top,
                 thresholds,
                 if reindex {
@@ -270,7 +270,7 @@ fn execute(
             let to_item = |result: SearchResult| -> io::Result<ResultItem> {
                 let path = result
                     .path
-                    .strip_prefix(request.path())
+                    .strip_prefix(&root)
                     .map_err(|_| io::Error::other("search result outside server root"))?;
                 Ok(ResultItem {
                     path: path.as_os_str().as_bytes().to_vec(),

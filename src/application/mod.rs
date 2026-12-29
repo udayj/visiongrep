@@ -1,7 +1,11 @@
 mod query;
 mod snapshot_cache;
 
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Read;
 use std::num::NonZeroUsize;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +17,7 @@ use crate::embedding::NormalizedEmbedding;
 use crate::error::VisionGrepError;
 use crate::index::{
     ImageFile, ImageIndex, IndexLocation, IndexSnapshot, IngestEvent, ReconciliationPlan,
-    SearchRoot, discover_images, embed_images, ingest_into_index,
+    SearchRoot, discover_images, embed_images, ingest_into_index, listed_images,
 };
 use crate::model::{ArtifactEvent, ArtifactVerification, Models, embedding_contract};
 use crate::ranking::{Ranker, Ranking, Thresholds};
@@ -26,9 +30,15 @@ pub(crate) enum CacheMode {
     Disabled,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Candidates {
+    Directory(PathBuf),
+    FileList(PathBuf),
+}
+
 pub(crate) struct SearchRequest {
     query: Query,
-    path: PathBuf,
+    candidates: Candidates,
     top: NonZeroUsize,
     thresholds: Thresholds,
     cache_mode: CacheMode,
@@ -39,7 +49,7 @@ pub(crate) struct SearchRequest {
 impl SearchRequest {
     pub(crate) fn new(
         query: Query,
-        path: PathBuf,
+        candidates: Candidates,
         top: NonZeroUsize,
         thresholds: Thresholds,
         cache_mode: CacheMode,
@@ -48,7 +58,7 @@ impl SearchRequest {
     ) -> Self {
         Self {
             query,
-            path,
+            candidates,
             top,
             thresholds,
             cache_mode,
@@ -58,7 +68,8 @@ impl SearchRequest {
     }
 
     pub(crate) fn can_use_server(&self) -> bool {
-        self.cache_mode != CacheMode::Disabled
+        matches!(self.candidates, Candidates::Directory(_))
+            && self.cache_mode != CacheMode::Disabled
             && self.artifact_verification == ArtifactVerification::Fast
     }
 
@@ -74,8 +85,8 @@ impl SearchRequest {
         &self.query
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    pub(crate) fn candidates(&self) -> &Candidates {
+        &self.candidates
     }
 
     pub(crate) fn index_path(&self) -> Option<&Path> {
@@ -99,6 +110,7 @@ pub(crate) enum SearchEvent {
 
 pub(crate) struct SearchOutcome {
     pub(crate) ranking: Ranking,
+    pub(crate) skipped_unsupported: usize,
     pub(crate) pending_query_write: Option<PendingQueryWrite>,
 }
 
@@ -120,6 +132,68 @@ struct RankedQuery<'a> {
     embedding_to_persist: Option<(&'a str, NormalizedEmbedding)>,
 }
 
+fn read_file_list(path: &Path) -> Result<Vec<PathBuf>, VisionGrepError> {
+    let read_error = |source| VisionGrepError::FileListRead {
+        path: path.to_owned(),
+        source,
+    };
+    let bytes = if path == Path::new("-") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+        bytes
+    } else {
+        std::fs::read(path).map_err(read_error)?
+    };
+    parse_file_list(path, &bytes)
+}
+
+fn parse_file_list(path: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>, VisionGrepError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for (index, entry) in bytes
+        .strip_suffix(&[0])
+        .unwrap_or(bytes)
+        .split(|&b| b == 0)
+        .enumerate()
+    {
+        if entry.is_empty() {
+            return Err(VisionGrepError::EmptyFileListEntry {
+                path: path.to_owned(),
+                entry: index + 1,
+            });
+        }
+        paths.push(PathBuf::from(OsString::from_vec(entry.to_vec())));
+    }
+    Ok(paths)
+}
+
+fn restore_paths(
+    ranking: &mut Ranking,
+    root: &SearchRoot,
+    mut supplied: HashMap<PathBuf, PathBuf>,
+) -> Result<(), VisionGrepError> {
+    let results = match ranking {
+        Ranking::Matches(results) => results.as_mut_slice(),
+        Ranking::NoMatch { closest } => closest.as_mut_slice(),
+    };
+    for result in results {
+        result.path = result
+            .path
+            .strip_prefix(root.display_path())
+            .ok()
+            .and_then(|relative| supplied.remove(relative))
+            .ok_or_else(|| VisionGrepError::MissingListedPath {
+                path: result.path.clone(),
+            })?;
+    }
+    Ok(())
+}
+
 /// Coordinates one search and reports progress without depending on terminal presentation.
 pub(crate) fn search_with_models(
     request: &SearchRequest,
@@ -129,13 +203,42 @@ pub(crate) fn search_with_models(
     timing: &mut TimingRecorder,
 ) -> Result<SearchOutcome, VisionGrepError> {
     let path_started = timing.start();
-    let root = resolve_root(&request.path)?;
+    let (root, paths) = match request.candidates() {
+        Candidates::Directory(path) => (resolve_root(path)?, None),
+        Candidates::FileList(path) => {
+            let paths = read_file_list(path)?;
+            (SearchRoot::resolve(Path::new("/"))?, Some(paths))
+        }
+    };
     let query = request.query.resolve()?;
     timing.record(Phase::PathValidationCanonicalization, path_started);
 
-    if request.cache_mode == CacheMode::Disabled {
+    if let Some(paths) = paths {
+        let started = timing.start();
+        let listed = listed_images(&root, paths)?;
+        timing.record(Phase::RecursiveDiscoveryMetadata, started);
+        timing.set_corpus_size(listed.files.len());
+        let mut ranking = search_without_cache(
+            &root,
+            &listed.files,
+            query,
+            request,
+            models,
+            on_event,
+            timing,
+        )?;
+        restore_paths(&mut ranking, &root, listed.supplied_paths)?;
         return Ok(SearchOutcome {
-            ranking: search_without_cache(&root, query, request, models, on_event, timing)?,
+            ranking,
+            skipped_unsupported: listed.unsupported,
+            pending_query_write: None,
+        });
+    }
+    if request.cache_mode == CacheMode::Disabled {
+        let files = discover(&root, timing)?;
+        return Ok(SearchOutcome {
+            ranking: search_without_cache(&root, &files, query, request, models, on_event, timing)?,
+            skipped_unsupported: 0,
             pending_query_write: None,
         });
     }
@@ -160,6 +263,7 @@ fn discover(
 /// only after at least one corpus image has been embedded.
 fn search_without_cache(
     root: &SearchRoot,
+    files: &[ImageFile],
     query: ResolvedQuery<'_>,
     request: &SearchRequest,
     models: &Models,
@@ -168,13 +272,12 @@ fn search_without_cache(
 ) -> Result<Ranking, VisionGrepError> {
     timing.set_index_cache_state(CacheState::NotApplicable);
     timing.set_query_cache_state(CacheState::NotApplicable);
-    let files = discover(root, timing)?;
     let snapshot = if files.is_empty() {
         IndexSnapshot::default()
     } else {
         embed_images(
             root,
-            &files,
+            files,
             models,
             &mut |event| on_event(SearchEvent::Index(event)),
             timing,
@@ -303,6 +406,7 @@ fn search_cached(
     if let Some((text, embedding)) = ranked.embedding_to_persist {
         return Ok(SearchOutcome {
             ranking: ranked.ranking,
+            skipped_unsupported: 0,
             pending_query_write: Some(PendingQueryWrite {
                 index,
                 text: text.to_owned(),
@@ -316,6 +420,7 @@ fn search_cached(
     timing.record(Phase::IndexClose, close_started);
     Ok(SearchOutcome {
         ranking: ranked.ranking,
+        skipped_unsupported: 0,
         pending_query_write: None,
     })
 }
@@ -408,6 +513,7 @@ fn search_reindexed(
     timing.record(Phase::IndexInstallation, installation_started);
     Ok(SearchOutcome {
         ranking: ranked.ranking,
+        skipped_unsupported: 0,
         pending_query_write: None,
     })
 }
@@ -508,6 +614,52 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn file_list_preserves_native_bytes_and_only_allows_one_trailing_nul() {
+        let path = Path::new("-");
+        assert!(parse_file_list(path, b"").unwrap().is_empty());
+        for input in [b"a\0b\xff".as_slice(), b"a\0b\xff\0"] {
+            let paths = parse_file_list(path, input).unwrap();
+            assert_eq!(paths.len(), 2);
+            assert_eq!(paths[0], Path::new("a"));
+            assert_eq!(paths[1].as_os_str().as_bytes(), b"b\xff");
+        }
+        for input in [b"\0".as_slice(), b"\0a", b"a\0\0", b"a\0\0b"] {
+            assert!(matches!(
+                parse_file_list(path, input),
+                Err(VisionGrepError::EmptyFileListEntry { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn restores_supplied_spelling_for_matches_and_closest() {
+        let root = SearchRoot::resolve(Path::new("/")).unwrap();
+        let result = crate::ranking::SearchResult {
+            path: "/photos/a.jpg".into(),
+            score: 0.3,
+            terms: None,
+        };
+        for mut ranking in [
+            Ranking::Matches(vec![result.clone()]),
+            Ranking::NoMatch {
+                closest: Some(result),
+            },
+        ] {
+            restore_paths(
+                &mut ranking,
+                &root,
+                HashMap::from([("photos/a.jpg".into(), "./alias.jpg".into())]),
+            )
+            .unwrap();
+            let restored = match &ranking {
+                Ranking::Matches(results) => &results[0],
+                Ranking::NoMatch { closest } => closest.as_ref().unwrap(),
+            };
+            assert_eq!(restored.path.as_os_str(), "./alias.jpg");
+        }
+    }
+
     fn search(
         request: &SearchRequest,
         on_event: &mut impl FnMut(SearchEvent),
@@ -582,7 +734,7 @@ mod tests {
     fn image_request(root: &Path, query: &Path, cache_mode: CacheMode) -> SearchRequest {
         SearchRequest::new(
             Query::Image(query.to_owned().into()),
-            root.to_owned(),
+            Candidates::Directory(root.to_owned()),
             NonZeroUsize::MIN,
             Thresholds::default(),
             cache_mode,
@@ -782,7 +934,7 @@ mod tests {
         drop(index);
         let request = SearchRequest::new(
             Query::Text("robot".to_owned()),
-            directory.path().to_owned(),
+            Candidates::Directory(directory.path().to_owned()),
             NonZeroUsize::new(5).unwrap(),
             Thresholds::default(),
             CacheMode::Use,
@@ -842,7 +994,7 @@ mod tests {
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
         let request = SearchRequest::new(
             Query::Text("robot".to_owned()),
-            root.path().to_owned(),
+            Candidates::Directory(root.path().to_owned()),
             NonZeroUsize::new(5).unwrap(),
             Thresholds::default(),
             CacheMode::Use,

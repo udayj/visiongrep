@@ -4,7 +4,7 @@ visiongrep searches a folder of images by what is in them. You describe what you
 an example, or do both, and it prints the closest matches.
 
 ```sh
-visiongrep "a dog on a beach" ./photos
+visiongrep "a dog on a beach" --dir ./photos
 ```
 
 It is written mainly for coding agents such as Claude Code and Codex, though it works just as
@@ -35,10 +35,10 @@ need Rust 1.89 or newer and a C compiler. The optimized build takes several minu
 ## Examples
 
 ```sh
-visiongrep "a dog on a beach" ./photos
-visiongrep --image ./reference.jpg ./photos
-visiongrep "at night" --image ./reference.jpg ./photos
-visiongrep "a dog on a beach" ./photos --contact-sheet ./sheet.png
+visiongrep "a dog on a beach" --dir ./photos
+visiongrep --image ./reference.jpg --dir ./photos
+visiongrep "at night" --image ./reference.jpg --dir ./photos
+visiongrep "a dog on a beach" --dir ./photos --contact-sheet ./sheet.png
 ```
 
 The first search of a folder is slow because every image has to be embedded. The embeddings are
@@ -51,7 +51,7 @@ are numbered in the same order as the results, so whoever looks at it, you or an
 "number 4" and get the path back.
 
 ```sh
-visiongrep "wide landscape, dark sky, empty space at the top" ./photos \
+visiongrep "wide landscape, dark sky, empty space at the top" --dir ./photos \
   --top 12 --json --contact-sheet /tmp/sheet.png
 ```
 
@@ -59,7 +59,7 @@ Filling out a mood board. Pass the pictures you already have and copy out what c
 
 ```sh
 mkdir -p board
-visiongrep --image a.jpg --image b.jpg --image c.jpg ./archive --top 30 -0 |
+visiongrep --image a.jpg --image b.jpg --image c.jpg --dir ./archive --top 30 -0 |
   xargs -0 -I{} cp {} ./board/
 ```
 
@@ -67,7 +67,7 @@ Choosing your own cutoff. `--threshold -1` turns off the built-in threshold and 
 filtering instead:
 
 ```sh
-visiongrep "receipts or invoices" ./scans --top 50 --threshold -1 --json |
+visiongrep "receipts or invoices" --dir ./scans --top 50 --threshold -1 --json |
   jq -r '.[] | select(.score > 0.22) | .path'
 ```
 
@@ -82,8 +82,8 @@ Claude Code or `~/.codex/skills/` for Codex.
 If your agent doesn't load skills, a few lines in `AGENTS.md` or `CLAUDE.md` cover the essentials:
 
 ```markdown
-To find images by content, run `visiongrep "<description>" <dir> --json --top 10`.
-For images similar to a file, run `visiongrep --image <file> <dir> --json`. For "more like
+To find images by content, run `visiongrep "<description>" --dir <dir> --json --top 10`.
+For images similar to a file, run `visiongrep --image <file> --dir <dir> --json`. For "more like
 these", pass several `--image` files. For "like this, but ...", combine text and `--image`.
 Add `--contact-sheet /tmp/sheet.png` and look at the sheet to check matches by number.
 Exit code 1 means nothing matched. Read the closest score on stderr, then retry once with a
@@ -93,7 +93,7 @@ image isn't there; don't open images one by one. Never pass `--reindex`.
 
 Index the folder first. The first use of a folder downloads the models and embeds every image.
 For a few thousand photos that takes minutes, which is longer than most agents will wait for a
-command. Run `visiongrep index DIR` yourself before handing the folder over, or tell the agent to
+command. Run `visiongrep index --dir DIR` yourself before handing the folder over, or tell the agent to
 run it with a long timeout. If it gets cut off, running it again picks up where it stopped. After
 that a new query takes well under a second and a repeated one a few milliseconds.
 
@@ -116,15 +116,26 @@ library, or call a language model. That's the agent's job, or the job of the res
 
 ## Search options
 
+Use `--dir` (or `-d`) for the directory in both search and index commands. The only
+positional search argument is the text query.
+
+```text
+visiongrep [OPTIONS] <QUERY> --dir <DIR>
+visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>
+visiongrep [OPTIONS] <QUERY> --files0-from <FILE>
+visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>
+visiongrep index --dir <DIR> [OPTIONS]
+```
+
 ```sh
-visiongrep "sunset" ./photos --top 10 --threshold 0.3
-visiongrep "sunset" ./photos --json
-visiongrep --image a.jpg --image b.jpg ./photos --json
-visiongrep "at night" --image ref.jpg ./photos --json
-visiongrep "sunset" ./photos --paths-only
-visiongrep "sunset" ./photos --top 12 --contact-sheet ./sheet.png
-visiongrep "sunset" ./photos --index-path ./photos.db
-visiongrep "sunset" ./photos --no-cache
+visiongrep "sunset" --dir ./photos --top 10 --threshold 0.3
+visiongrep "sunset" --dir ./photos --json
+visiongrep --image a.jpg --image b.jpg --dir ./photos --json
+visiongrep "at night" --image ref.jpg --dir ./photos --json
+visiongrep "sunset" --dir ./photos --paths-only
+visiongrep "sunset" --dir ./photos --top 12 --contact-sheet ./sheet.png
+visiongrep "sunset" --dir ./photos --index-path ./photos.db
+visiongrep "sunset" --dir ./photos --no-cache
 visiongrep --help
 ```
 
@@ -139,6 +150,25 @@ no image reached the threshold 0.6; closest: 0.552 ./photos/IMG_1.jpg
 Text scores are lower than you might expect. A good text match often lands between 0.25 and 0.35,
 while similar images usually score about 0.6 or higher.
 
+### Search a file list with `--files0-from`
+
+Use `--files0-from list.bin` in place of `--dir` to rank NUL-separated paths, or
+`--files0-from -` to read them from stdin. Use `-0` to pass matches to another search.
+
+```sh
+fd -e jpg --changed-within 30d -0 . ./photos | visiongrep "outdoor portraits" --files0-from - --json
+git ls-files -z -- '*.png' | visiongrep "settings screen" --files0-from - --json
+fd -e jpg -0 . ./photos | visiongrep "people" --files0-from - --top 100 -0 |
+  visiongrep "outdoor portraits" --files0-from - --top 10 --json
+```
+
+Relative paths start in the current working directory. If several paths resolve to the same
+file, the first spelling appears in results. Missing files, directories and empty entries are
+errors. Unsupported extensions are skipped.
+
+List searches run in-process without reading or writing an index. They re-embed every listed
+image on every run. For repeated searches over the same files, use the directory form.
+
 ### Several reference images
 
 You can pass `--image` up to eight times. Results are ranked by their mean cosine similarity to
@@ -150,7 +180,7 @@ benchmark results.
 
 ### Text and an image together
 
-For "like this, but at night", run `visiongrep "at night" --image ref.jpg ./photos`. A result has
+For "like this, but at night", run `visiongrep "at night" --image ref.jpg --dir ./photos`. A result has
 to meet both the text and the image threshold. An explicit `--threshold` sets both to the same
 value, and `--threshold -1` returns the top candidates whatever they score.
 
@@ -170,14 +200,14 @@ label N for the Nth result. It allows `--top` up to 36 and writes nothing when n
 `--null` (or `-0`) prints exact paths separated by NUL bytes. `--quiet` hides progress.
 
 If your query is also the name of a subcommand, put an option before it:
-`visiongrep --top 5 server ./photos`.
+`visiongrep --top 5 server --dir ./photos`.
 
 Exit codes are `0` for matches, `1` for no matches and `2` for an operational or argument error.
 
 ## Index a folder ahead of time
 
 ```sh
-visiongrep index ./photos
+visiongrep index --dir ./photos
 ```
 
 `index` downloads any missing models, embeds new or changed images and prepares the optimized
@@ -233,7 +263,7 @@ job is running.
 `visiongrep server stop` asks it to shut down once active requests finish.
 `visiongrep server run` runs it in the foreground.
 
-`--no-server` runs a search or `index` in-process. Searches with `--no-cache` or
+`--no-server` runs a search or `index` in-process. Searches with `--files0-from`, `--no-cache` or
 `--verify-models` always run in-process, and so does any command that can't reach the server.
 
 `--timing` writes a JSON report of where the time went to stderr, or to `--timing-file PATH`. A

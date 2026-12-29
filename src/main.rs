@@ -84,6 +84,13 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
                 &mut |event| terminal.handle_event(event),
                 &mut timing,
             )?;
+            let skipped = outcome.skipped_unsupported;
+            if skipped > 0 && !command.quiet {
+                let files = if skipped == 1 { "file" } else { "files" };
+                eprintln!(
+                    "visiongrep: skipped {skipped} listed {files} with unsupported extensions"
+                );
+            }
             if let Some(write) = outcome.pending_query_write {
                 let write_started = timing.start();
                 write.persist()?;

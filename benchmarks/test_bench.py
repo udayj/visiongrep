@@ -207,6 +207,17 @@ class CalibrationTests(unittest.TestCase):
 
 
 class ComparisonTests(unittest.TestCase):
+    @patch("benchmarks.bench.subprocess.check_output")
+    def test_directory_syntax_is_detected_once_per_binary(self, probe):
+        self.addCleanup(bench.directory_flags.cache_clear)
+        probe.side_effect = [b"Usage: visiongrep QUERY DIR", b"  -d, --dir <DIR>"]
+        for binary, directory in [("old", ["photos"]), ("new", ["--dir", "photos"])]:
+            state = {"binary": binary, "images": "photos", "index": "index.db"}
+            for command, query in [(bench.command(state, query="car"), ["car"]),
+                                   (bench.command(state, image="ref.jpg"), ["--image", "ref.jpg"])]:
+                self.assertEqual(command[:command.index("--top")], [binary, *query, *directory])
+        self.assertEqual(probe.call_count, 2)
+
     def test_change_and_paired_bootstrap(self):
         change, low, high = bench.change_interval([10, 20, 30], [5, 10, 15])
         self.assertAlmostEqual(change, 0.5)

@@ -5,6 +5,9 @@ machine. It reports timing and peak memory, checks that search results agree, an
 can compare retrieval quality. Each comparison is fresh; results from separate
 runs are not intended to be combined.
 
+`bench.py` checks each binary's `--help` once before timing searches. It uses `--dir DIR`
+for current builds and a positional directory for older releases.
+
 ## Local comparisons
 
 Python 3.12, Git, Rust and Cargo are required. Download and verify the pinned
@@ -111,12 +114,12 @@ These scripts need the pinned versions listed at the top of each file in an isol
 environment.
 
 `model_contract/bench_text_variants.py` compares the text query path of two or more binaries,
-each with its own pinned text model: warm-server `text_inference` and total time from `--timing`,
+each supporting `--dir` and using its own pinned text model: warm-server `text_inference` and total time from `--timing`,
 one-shot time and peak memory, and shared-server memory. Run `bench.py prepare` first. To try a
 text model that is not pinned yet, build a binary whose `TEXT_MODEL` manifest entry names it and
 add the file to `artifacts.json`.
 
 ```sh
 python3 benchmarks/model_contract/bench_text_variants.py \
-    --variant before /path/to/old/visiongrep --variant after target/release/visiongrep
+    --variant before /path/to/baseline/visiongrep --variant after target/release/visiongrep
 ```

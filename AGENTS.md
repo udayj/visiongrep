@@ -1135,7 +1135,7 @@ Never mix progress output with result output.
 Preserve shell composability:
 
 ```text
-visiongrep "query" ./photos/ | head -3
+visiongrep "query" --dir ./photos/ | head -3
 ```
 
 should emit only result data to the pipe.

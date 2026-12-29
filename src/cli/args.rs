@@ -2,10 +2,10 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{ArgGroup, CommandFactory, Parser, Subcommand, error::ErrorKind};
 
 use super::terminal::OutputFormat;
-use crate::application::{CacheMode, Query, References, SearchRequest};
+use crate::application::{CacheMode, Candidates, Query, References, SearchRequest};
 use crate::model::ArtifactVerification;
 use crate::ranking::{SimilarityThreshold, Thresholds};
 use crate::timing::TimingDestination;
@@ -13,6 +13,22 @@ use crate::timing::TimingDestination;
 #[derive(Debug, Parser)]
 #[command(
     version,
+    // Not required here: into_command reports a missing source after a stray positional, which
+    // usually means a directory given the old way.
+    group = ArgGroup::new("source").args(["dir", "files0_from"]).multiple(false),
+    group = ArgGroup::new("search").args(["query", "image"]).required(true).multiple(true),
+    override_usage = "visiongrep [OPTIONS] <QUERY> --dir <DIR>
+       visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>
+       visiongrep [OPTIONS] <QUERY> --files0-from <FILE>
+       visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>
+       visiongrep index --dir <DIR> [OPTIONS]",
+    after_help = r#"Examples:
+  visiongrep "red car" --dir ./photos
+  visiongrep --image ref.jpg --dir ./photos
+  visiongrep "at night" --image ref.jpg -d ./photos
+  fd -0 -t f . ./photos | visiongrep "sunset" --files0-from -
+  visiongrep "people" -d ./photos -0 | visiongrep "at night" --files0-from - --json
+  visiongrep index --dir ./photos"#,
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true,
     about = "Rust-native visual grep for local folders, scripts, and AI agents"
@@ -28,14 +44,8 @@ pub(crate) struct Cli {
     )]
     pub(crate) no_server: bool,
 
-    // With --image alone the first positional is a native path. Clap's
-    // allow_missing_positional would skip text followed by an option.
-    #[arg(
-        required = true,
-        value_name = "QUERY_OR_PATH",
-        help = "Text to find, or the search directory for image-only queries"
-    )]
-    query_or_path: Option<OsString>,
+    #[arg(help = "Text to find")]
+    query: Option<String>,
 
     #[arg(
         long,
@@ -44,11 +54,19 @@ pub(crate) struct Cli {
     )]
     image: Option<Vec<PathBuf>>,
 
+    #[arg(short = 'd', long, help = "Directory to search recursively")]
+    dir: Option<PathBuf>,
+
+    #[arg(hide = true)]
+    extra: Vec<OsString>,
+
     #[arg(
-        required_unless_present = "image",
-        help = "Directory to search recursively"
+        long,
+        value_name = "FILE",
+        conflicts_with_all = ["index_path", "reindex", "no_cache"],
+        help = "Search NUL-separated paths from FILE (- for stdin) in-process without an index"
     )]
-    path: Option<PathBuf>,
+    files0_from: Option<PathBuf>,
 
     #[arg(
         short = 'n',
@@ -142,6 +160,7 @@ pub(crate) enum Subcommands {
         #[arg(short = 'q', long = "quiet", help = "Suppress progress output")]
         quiet: bool,
         /// Directory to index recursively
+        #[arg(short = 'd', long = "dir", value_name = "DIR")]
         path: PathBuf,
     },
     /// Manage the shared socket server
@@ -182,7 +201,7 @@ impl Cli {
         {
             args.swap(1, 2);
         }
-        let cli = Self::try_parse_from(args)?;
+        let cli = Self::try_parse_from(&args)?;
         if cli.no_server
             && matches!(
                 cli.subcommand,
@@ -200,6 +219,17 @@ impl Cli {
     }
 
     pub(crate) fn into_command(self) -> Result<Command, clap::Error> {
+        if let Some(extra) = self.extra.first() {
+            let extra = extra.to_string_lossy();
+            let message = if self.dir.is_none() && self.files0_from.is_none() {
+                format!(
+                    "unexpected argument '{extra}'; pass the search directory with --dir {extra}"
+                )
+            } else {
+                format!("unexpected argument '{extra}'")
+            };
+            return Err(Self::command().error(ErrorKind::UnknownArgument, message));
+        }
         if self.contact_sheet.is_some() && self.top.get() > crate::contact_sheet::MAX_RESULTS {
             return Err(Self::command().error(
                 ErrorKind::ArgumentConflict,
@@ -209,29 +239,47 @@ impl Cli {
                 ),
             ));
         }
-        let first = self.query_or_path.ok_or_else(missing_path)?;
         let references = self
             .image
             .map(References::new)
             .transpose()
             .map_err(|error| Self::command().error(ErrorKind::ValueValidation, error))?;
-        let (query, path) = match (self.path, references) {
-            (Some(path), None) => (Query::Text(parse_query(first)?), path),
-            (Some(path), Some(image)) => (
-                Query::TextAndImage {
-                    text: parse_query(first)?,
-                    image,
-                },
-                path,
-            ),
-            (None, Some(image)) => {
-                let path = PathBuf::from(first);
-                if !path.exists() {
-                    return Err(missing_path());
-                }
-                (Query::Image(image), path)
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err(Self::command().error(
+                ErrorKind::ValueValidation,
+                "query must contain non-whitespace characters",
+            ));
+        }
+        let query = match (self.query, references) {
+            (Some(text), None) => Query::Text(text),
+            (Some(text), Some(image)) => Query::TextAndImage { text, image },
+            (None, Some(image)) => Query::Image(image),
+            (None, None) => {
+                return Err(Self::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "provide a text query or --image FILE",
+                ));
             }
-            (None, None) => return Err(missing_path()),
+        };
+        let candidates = match (self.dir, self.files0_from) {
+            (Some(dir), None) => Candidates::Directory(dir),
+            (None, Some(list)) => Candidates::FileList(list),
+            (None, None) => {
+                return Err(Self::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "provide --dir DIR or --files0-from FILE",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(Self::command().error(
+                    ErrorKind::ArgumentConflict,
+                    "--dir and --files0-from cannot be used together",
+                ));
+            }
         };
         let cache_mode = if self.no_cache {
             CacheMode::Disabled
@@ -260,7 +308,7 @@ impl Cli {
         Ok(Command {
             request: SearchRequest::new(
                 query,
-                path,
+                candidates,
                 self.top,
                 thresholds,
                 cache_mode,
@@ -281,29 +329,50 @@ impl Cli {
     }
 }
 
-fn missing_path() -> clap::Error {
-    Cli::command().error(
-        ErrorKind::MissingRequiredArgument,
-        "provide a search directory; with --image, put a text query before the directory",
-    )
-}
-
-fn parse_query(value: OsString) -> Result<String, clap::Error> {
-    let text = value.into_string().map_err(|_| {
-        Cli::command().error(ErrorKind::InvalidUtf8, "text query must be valid UTF-8")
-    })?;
-    if text.trim().is_empty() {
-        return Err(Cli::command().error(
-            ErrorKind::ValueValidation,
-            "query must contain non-whitespace characters",
-        ));
-    }
-    Ok(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_searches_accept_text_images_and_chained_output_in_process() {
+        for args in [
+            vec!["outdoor portraits", "--files0-from", "-", "--json"],
+            vec!["sunset", "--files0-from", "list.bin"],
+            vec!["--image", "ref.jpg", "--files0-from", "-"],
+            vec!["at night", "--image", "ref.jpg", "--files0-from", "-"],
+            vec!["people", "--files0-from", "-", "--top", "100", "-0"],
+            vec![
+                "outdoor portraits",
+                "--files0-from",
+                "-",
+                "--top",
+                "10",
+                "--json",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(["visiongrep"].into_iter().chain(args)).unwrap();
+            let command = cli.into_command().unwrap();
+            assert!(!command.request.can_use_server());
+        }
+    }
+
+    #[test]
+    fn list_searches_conflict_with_cache_options() {
+        for extra in [
+            vec!["--index-path", "index.db"],
+            vec!["--reindex"],
+            vec!["--no-cache"],
+        ] {
+            let args = ["visiongrep", "q"]
+                .into_iter()
+                .chain(extra)
+                .chain(["--files0-from", "-"]);
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap_err().kind(),
+                ErrorKind::ArgumentConflict
+            );
+        }
+    }
 
     #[test]
     fn contact_sheet_preserves_output_format() {
@@ -315,6 +384,7 @@ mod tests {
             let command = Cli::try_parse_from([
                 "visiongrep",
                 "bike",
+                "--dir",
                 "photos",
                 "--top",
                 "16",
@@ -332,7 +402,7 @@ mod tests {
 
     #[test]
     fn only_contact_sheets_limit_top_to_36() {
-        let args = ["visiongrep", "bike", "photos", "--top", "37"];
+        let args = ["visiongrep", "bike", "--dir", "photos", "--top", "37"];
         assert!(Cli::try_parse_from(args).unwrap().into_command().is_ok());
         let cli =
             Cli::try_parse_from(args.into_iter().chain(["--contact-sheet", "sheet.png"])).unwrap();
@@ -343,6 +413,7 @@ mod tests {
         let command = Cli::try_parse_from([
             "visiongrep",
             "bike",
+            "--dir",
             "photos",
             "--top",
             "36",
@@ -379,6 +450,7 @@ mod tests {
             "--index-path",
             "photos.db",
             "--quiet",
+            "--dir",
             "photos",
         ])
         .unwrap();
@@ -395,8 +467,9 @@ mod tests {
         assert!(quiet);
         for args in [
             vec!["visiongrep", "index"],
-            vec!["visiongrep", "index", "photos", "--top", "3"],
-            vec!["visiongrep", "index", "photos", "--no-cache"],
+            vec!["visiongrep", "index", "photos"],
+            vec!["visiongrep", "index", "--dir", "photos", "--top", "3"],
+            vec!["visiongrep", "index", "--dir", "photos", "--no-cache"],
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "accepted {args:?}");
         }
@@ -404,19 +477,21 @@ mod tests {
 
     #[test]
     fn subcommand_name_can_still_be_a_literal_query() {
-        let cli = Cli::try_parse_from(["visiongrep", "--top", "5", "server", "photos"]).unwrap();
-        assert_eq!(cli.query_or_path, Some("server".into()));
+        let cli =
+            Cli::try_parse_from(["visiongrep", "--top", "5", "server", "--dir", "photos"]).unwrap();
+        assert_eq!(cli.query, Some("server".into()));
         assert!(cli.subcommand.is_none());
-        let cli = Cli::try_parse_from(["visiongrep", "--top", "5", "index", "photos"]).unwrap();
-        assert_eq!(cli.query_or_path, Some("index".into()));
+        let cli =
+            Cli::try_parse_from(["visiongrep", "--top", "5", "index", "--dir", "photos"]).unwrap();
+        assert_eq!(cli.query, Some("index".into()));
         assert!(cli.subcommand.is_none());
     }
 
     #[test]
     fn global_no_server_can_precede_or_follow_a_subcommand() {
         for args in [
-            ["visiongrep", "--no-server", "index", "photos"],
-            ["visiongrep", "index", "photos", "--no-server"],
+            ["visiongrep", "--no-server", "index", "--dir", "photos"],
+            ["visiongrep", "index", "-d", "photos", "--no-server"],
         ] {
             let cli = Cli::parse_args(args.map(OsString::from).to_vec()).unwrap();
             assert!(cli.no_server);
@@ -432,45 +507,8 @@ mod tests {
     }
 
     #[test]
-    fn missing_image_search_directory_suggests_combined_syntax() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("drum");
-        let args = [
-            "visiongrep".as_ref(),
-            missing.as_os_str(),
-            "--image".as_ref(),
-            "ref.jpg".as_ref(),
-        ];
-        let cli = Cli::try_parse_from(args).unwrap();
-        let Err(error) = cli.into_command() else {
-            panic!("expected a missing directory error")
-        };
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
-        assert!(error.to_string().contains(
-            "provide a search directory; with --image, put a text query before the directory"
-        ));
-    }
-
-    #[test]
-    fn image_query_accepts_options_before_or_after_an_existing_directory() {
-        for args in [
-            vec!["visiongrep", "--image", "reference.png", "."],
-            vec!["visiongrep", ".", "--image", "reference.png"],
-            vec!["visiongrep", "--image", "reference.png", "--", "."],
-        ] {
-            let cli = Cli::try_parse_from(args).unwrap();
-            let command = cli.into_command().unwrap();
-            assert_eq!(command.request.path(), std::path::Path::new("."));
-            assert_eq!(
-                command.request.query(),
-                &Query::Image(PathBuf::from("reference.png").into())
-            );
-        }
-    }
-
-    #[test]
     fn repeated_images_surround_positionals_and_count_before_deduplication() {
-        for positionals in [vec!["."], vec!["night", "."]] {
+        for positionals in [vec!["-d", "."], vec!["night", "-d", "."]] {
             let args = ["visiongrep", "--image", "a"]
                 .into_iter()
                 .chain(positionals)
@@ -482,7 +520,7 @@ mod tests {
             };
             assert_eq!(image.paths(), [PathBuf::from("a"), PathBuf::from("b")]);
         }
-        let args = ["visiongrep", "."]
+        let args = ["visiongrep", "-d", "."]
             .into_iter()
             .chain(["--image", "a"].into_iter().cycle().take(18));
         let error = Cli::try_parse_from(args)
@@ -495,22 +533,127 @@ mod tests {
     }
 
     #[test]
-    fn text_query_keeps_its_original_positional_arguments() {
-        let cli = Cli::try_parse_from(["visiongrep", "red bicycle", "photos"]).unwrap();
-        assert_eq!(cli.query_or_path, Some("red bicycle".into()));
-        assert_eq!(cli.path, Some(PathBuf::from("photos")));
-        assert!(cli.image.is_none());
+    fn usage_shows_all_search_forms() {
+        let usage = Cli::command().render_usage().to_string();
+        for form in [
+            "visiongrep [OPTIONS] <QUERY> --dir <DIR>",
+            "visiongrep [OPTIONS] --image <FILE> [QUERY] --dir <DIR>",
+            "visiongrep [OPTIONS] <QUERY> --files0-from <FILE>",
+            "visiongrep [OPTIONS] --image <FILE> [QUERY] --files0-from <FILE>",
+            "visiongrep index --dir <DIR> [OPTIONS]",
+        ] {
+            assert!(usage.contains(form), "{usage}");
+        }
     }
 
     #[test]
-    fn a_query_and_search_path_are_required() {
-        for args in [
-            vec!["visiongrep"],
-            vec!["visiongrep", "photos"],
-            vec!["visiongrep", "--image", "reference.png"],
-            vec!["visiongrep", "--image"],
+    fn search_forms_select_the_query_and_candidates() {
+        let image = || PathBuf::from("ref.jpg").into();
+        let combined = || Query::TextAndImage {
+            text: "at night".into(),
+            image: image(),
+        };
+        let dir = || Candidates::Directory(".".into());
+        let list = || Candidates::FileList("-".into());
+        for (args, query, candidates) in [
+            (
+                vec!["--image", "ref.jpg", ".", "--files0-from", "-"],
+                Query::TextAndImage {
+                    text: ".".into(),
+                    image: image(),
+                },
+                list(),
+            ),
+            (
+                vec!["red car", "--dir", "."],
+                Query::Text("red car".into()),
+                dir(),
+            ),
+            (
+                vec!["--image", "ref.jpg", "--dir", "."],
+                Query::Image(image()),
+                dir(),
+            ),
+            (
+                vec!["--image", "ref.jpg", "at night", "-d", "."],
+                combined(),
+                dir(),
+            ),
+            (
+                vec![".", "--files0-from", "list.bin"],
+                Query::Text(".".into()),
+                Candidates::FileList("list.bin".into()),
+            ),
+            (
+                vec!["--image", "ref.jpg", "--files0-from", "-"],
+                Query::Image(image()),
+                list(),
+            ),
+            (
+                vec!["--image", "ref.jpg", "at night", "--files0-from", "-"],
+                combined(),
+                list(),
+            ),
         ] {
-            assert!(Cli::try_parse_from(&args).is_err(), "accepted {args:?}");
+            let cli = Cli::try_parse_from(["visiongrep"].into_iter().chain(args)).unwrap();
+            let request = cli.into_command().unwrap().request;
+            assert_eq!(request.query(), &query);
+            assert_eq!(request.candidates(), &candidates);
+        }
+    }
+
+    fn command_error(args: &[&str]) -> clap::Error {
+        let args = ["visiongrep"]
+            .iter()
+            .chain(args)
+            .map(OsString::from)
+            .collect();
+        match Cli::parse_args(args) {
+            Ok(cli) => cli.into_command().err().unwrap(),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn search_requires_a_query_and_exactly_one_source() {
+        for (args, phrase) in [
+            (vec![], "required"),
+            (vec!["--dir", "."], "required"),
+            (vec!["--files0-from", "-"], "required"),
+            (vec!["q"], "provide --dir DIR or --files0-from FILE"),
+            (
+                vec!["--image", "ref.jpg"],
+                "provide --dir DIR or --files0-from FILE",
+            ),
+        ] {
+            let error = command_error(&args);
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
+            assert!(error.to_string().contains(phrase), "{error}");
+        }
+        let error = command_error(&["q", "--dir", ".", "--files0-from", "-"]);
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn extra_positionals_suggest_dir_only_without_a_source() {
+        for (args, message) in [
+            (
+                vec!["q", "./photos"],
+                "unexpected argument './photos'; pass the search directory with --dir ./photos",
+            ),
+            (
+                vec!["q", "a", "b", "c"],
+                "unexpected argument 'a'; pass the search directory with --dir a",
+            ),
+            (vec!["q", "a", "--dir", "."], "unexpected argument 'a'\n"),
+            (
+                vec!["q", "a", "--files0-from", "-"],
+                "unexpected argument 'a'\n",
+            ),
+        ] {
+            let error = command_error(&args);
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument, "{args:?}");
+            assert!(error.to_string().contains(message), "{error}");
         }
     }
 
@@ -524,6 +667,7 @@ mod tests {
             OsString::from("visiongrep"),
             OsString::from("--image"),
             image.clone(),
+            OsString::from("--dir"),
             OsString::from("photos"),
         ])
         .unwrap();
@@ -533,9 +677,30 @@ mod tests {
     #[test]
     fn combined_query_accepts_image_before_or_after_text() {
         for args in [
-            ["visiongrep", "robot", "--image", "ref.png", "photos"],
-            ["visiongrep", "--image", "ref.png", "robot", "photos"],
-            ["visiongrep", "robot", "photos", "--image", "ref.png"],
+            [
+                "visiongrep",
+                "robot",
+                "--image",
+                "ref.png",
+                "--dir",
+                "photos",
+            ],
+            [
+                "visiongrep",
+                "--image",
+                "ref.png",
+                "robot",
+                "--dir",
+                "photos",
+            ],
+            [
+                "visiongrep",
+                "robot",
+                "--dir",
+                "photos",
+                "--image",
+                "ref.png",
+            ],
         ] {
             let command = Cli::try_parse_from(args).unwrap().into_command().unwrap();
             assert_eq!(
@@ -551,9 +716,16 @@ mod tests {
     #[test]
     fn thresholds_resolve_once_for_all_query_forms() {
         for args in [
-            &["visiongrep", "robot", "photos"][..],
-            &["visiongrep", "--image", "robot.png", "."],
-            &["visiongrep", "robot", "--image", "robot.png", "photos"],
+            &["visiongrep", "robot", "--dir", "photos"][..],
+            &["visiongrep", "--image", "robot.png", "-d", "."],
+            &[
+                "visiongrep",
+                "robot",
+                "--image",
+                "robot.png",
+                "--dir",
+                "photos",
+            ],
         ] {
             let command = Cli::try_parse_from(args).unwrap().into_command().unwrap();
             let defaults = command.request.thresholds();
@@ -571,10 +743,11 @@ mod tests {
 
     #[test]
     fn model_verification_is_opt_in() {
-        let default = Cli::try_parse_from(["visiongrep", "robot", "photos"]).unwrap();
+        let default = Cli::try_parse_from(["visiongrep", "robot", "--dir", "photos"]).unwrap();
         assert!(!default.verify_models);
         let explicit =
-            Cli::try_parse_from(["visiongrep", "robot", "photos", "--verify-models"]).unwrap();
+            Cli::try_parse_from(["visiongrep", "robot", "--dir", "photos", "--verify-models"])
+                .unwrap();
         assert!(explicit.verify_models);
         assert!(explicit.into_command().is_ok());
     }
@@ -582,15 +755,22 @@ mod tests {
     #[test]
     fn reindex_conflicts_with_no_cache() {
         assert!(
-            Cli::try_parse_from(["visiongrep", "robot", "photos", "--reindex", "--no-cache",])
-                .is_err()
+            Cli::try_parse_from([
+                "visiongrep",
+                "robot",
+                "--dir",
+                "photos",
+                "--reindex",
+                "--no-cache",
+            ])
+            .is_err()
         );
     }
 
     #[test]
     fn blank_query_is_rejected() {
         assert!(
-            Cli::try_parse_from(["visiongrep", "   ", "photos"])
+            Cli::try_parse_from(["visiongrep", "   ", "--dir", "photos"])
                 .unwrap()
                 .into_command()
                 .is_err()
@@ -599,8 +779,15 @@ mod tests {
 
     #[test]
     fn null_output_is_accepted_with_paths_only() {
-        let cli =
-            Cli::try_parse_from(["visiongrep", "robot", "photos", "--paths-only", "-0"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "visiongrep",
+            "robot",
+            "--dir",
+            "photos",
+            "--paths-only",
+            "-0",
+        ])
+        .unwrap();
 
         assert!(matches!(
             cli.into_command().unwrap().output_format,
@@ -614,6 +801,7 @@ mod tests {
             Cli::try_parse_from([
                 "visiongrep",
                 "robot",
+                "--dir",
                 "photos",
                 "--timing-file",
                 "timing.json",
@@ -628,6 +816,7 @@ mod tests {
             Cli::try_parse_from([
                 "visiongrep",
                 "robot",
+                "--dir",
                 "photos",
                 "--index-path",
                 "index.db",

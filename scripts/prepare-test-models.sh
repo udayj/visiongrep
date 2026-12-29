@@ -15,5 +15,5 @@ trap 'exit 143' TERM
 
 # One red RGB pixel; a fresh corpus ensures both vision and text artifacts are required.
 printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC' | base64 -d > "$model_setup_dir/pixel.png"
-"$test_binary" 'a red picture' "$model_setup_dir" \
+"$test_binary" 'a red picture' --dir "$model_setup_dir" \
     --no-cache --threshold -1 --json > /dev/null

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, hash_map::Entry};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -90,44 +91,101 @@ pub(crate) fn discover_images(root: &SearchRoot) -> Result<Vec<ImageFile>, Visio
                 path: entry.path().to_owned(),
                 source: source.into(),
             })?;
-        let modified = metadata
-            .modified()
-            .map_err(|source| VisionGrepError::ImageMetadata {
-                path: entry.path().to_owned(),
-                source,
-            })?
-            .duration_since(UNIX_EPOCH)
-            .map_err(|source| {
-                VisionGrepError::Io(std::io::Error::other(format!(
-                    "image mtime is before Unix epoch: {source}"
-                )))
-            })?;
-        let mtime_ns = i64::try_from(modified.as_nanos()).map_err(|_| {
-            VisionGrepError::ImageTimestampOutOfRange {
-                path: entry.path().to_owned(),
-            }
-        })?;
-        let size =
-            i64::try_from(metadata.len()).map_err(|_| VisionGrepError::ImageSizeOutOfRange {
-                path: entry.path().to_owned(),
-            })?;
-        let relative_path = entry
-            .path()
-            .strip_prefix(root.filesystem_path())
-            .map_err(|_| VisionGrepError::ImageOutsideSearchRoot {
-                path: entry.path().to_owned(),
-                root: root.filesystem_path().to_owned(),
-            })?
-            .to_owned();
-        files.push(ImageFile {
-            relative_path,
-            mtime_ns,
-            size,
-        });
+        let relative_path = relative_path(root, entry.path())?;
+        files.push(image_file(entry.path(), relative_path, &metadata)?);
     }
 
     files.sort_by(|left, right| left.path_bytes().cmp(right.path_bytes()));
     Ok(files)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ListedImages {
+    pub(crate) files: Vec<ImageFile>,
+    pub(crate) supplied_paths: HashMap<PathBuf, PathBuf>,
+    pub(crate) unsupported: usize,
+}
+
+pub(crate) fn listed_images(
+    root: &SearchRoot,
+    paths: Vec<PathBuf>,
+) -> Result<ListedImages, VisionGrepError> {
+    let mut images = ListedImages::default();
+    for path in paths {
+        let canonical =
+            path.canonicalize()
+                .map_err(|source| VisionGrepError::ListedFileResolve {
+                    path: path.clone(),
+                    source,
+                })?;
+        let relative = relative_path(root, &canonical)?;
+        let metadata = canonical
+            .metadata()
+            .map_err(|source| VisionGrepError::ImageMetadata {
+                path: path.clone(),
+                source,
+            })?;
+        if !metadata.is_file() {
+            return Err(VisionGrepError::ListedPathNotFile { path });
+        }
+        if ImageKind::from_path(&canonical).is_none() {
+            images.unsupported += 1;
+            continue;
+        }
+        if let Entry::Vacant(entry) = images.supplied_paths.entry(relative) {
+            images
+                .files
+                .push(image_file(&path, entry.key().clone(), &metadata)?);
+            entry.insert(path);
+        }
+    }
+    images
+        .files
+        .sort_by(|left, right| left.path_bytes().cmp(right.path_bytes()));
+    Ok(images)
+}
+
+fn relative_path(root: &SearchRoot, path: &Path) -> Result<PathBuf, VisionGrepError> {
+    let relative_path = path
+        .strip_prefix(root.filesystem_path())
+        .map_err(|_| VisionGrepError::ImageOutsideSearchRoot {
+            path: path.to_owned(),
+            root: root.filesystem_path().to_owned(),
+        })?
+        .to_owned();
+    Ok(relative_path)
+}
+
+fn image_file(
+    path: &Path,
+    relative_path: PathBuf,
+    metadata: &std::fs::Metadata,
+) -> Result<ImageFile, VisionGrepError> {
+    let modified = metadata
+        .modified()
+        .map_err(|source| VisionGrepError::ImageMetadata {
+            path: path.to_owned(),
+            source,
+        })?
+        .duration_since(UNIX_EPOCH)
+        .map_err(|source| {
+            VisionGrepError::Io(std::io::Error::other(format!(
+                "image mtime is before Unix epoch: {source}"
+            )))
+        })?;
+    let mtime_ns = i64::try_from(modified.as_nanos()).map_err(|_| {
+        VisionGrepError::ImageTimestampOutOfRange {
+            path: path.to_owned(),
+        }
+    })?;
+    let size = i64::try_from(metadata.len()).map_err(|_| VisionGrepError::ImageSizeOutOfRange {
+        path: path.to_owned(),
+    })?;
+    Ok(ImageFile {
+        relative_path,
+        mtime_ns,
+        size,
+    })
 }
 
 #[cfg(test)]
@@ -137,6 +195,83 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn listed_images_keep_first_spelling_and_sort_by_native_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SearchRoot::resolve(Path::new("/")).unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        // Byte ordering puts "a.jpg" before "a/b.jpg", unlike Path ordering.
+        let nested = dir.path().join("a/b.jpg");
+        let file = dir.path().join("a.jpg");
+        let alias = dir.path().join("alias.jpg");
+        let other = dir.path().join("notes.txt");
+        for path in [&nested, &file, &other] {
+            fs::write(path, []).unwrap();
+        }
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let listed = listed_images(
+            &root,
+            vec![nested.clone(), alias.clone(), file.clone(), other],
+        )
+        .unwrap();
+        assert_eq!(listed.unsupported, 1);
+        assert_eq!(listed.files.len(), 2);
+        for (image, canonical, supplied) in [
+            (&listed.files[0], file.canonicalize().unwrap(), alias),
+            (&listed.files[1], nested.canonicalize().unwrap(), nested),
+        ] {
+            assert_eq!(root.image_path(&image.relative_path), canonical);
+            assert_eq!(
+                listed.supplied_paths[&image.relative_path].as_os_str(),
+                supplied.as_os_str()
+            );
+        }
+    }
+
+    // macOS filesystems reject invalid UTF-8 at creation time.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn listed_images_preserve_non_utf8_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SearchRoot::resolve(Path::new("/")).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"image-\xff.png");
+        let path = dir.path().join(name);
+        fs::write(&path, []).unwrap();
+        let listed = listed_images(&root, vec![path.clone()]).unwrap();
+        let relative = &listed.files[0].relative_path;
+        assert_eq!(relative.file_name(), Some(name));
+        assert_eq!(listed.supplied_paths[relative], path);
+    }
+
+    #[test]
+    fn listed_images_reject_missing_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SearchRoot::resolve(Path::new("/")).unwrap();
+        let missing = dir.path().join("missing.txt");
+        assert!(matches!(listed_images(&root, vec![missing.clone()]),
+            Err(VisionGrepError::ListedFileResolve { path, source }) if path == missing && source.kind() == ErrorKind::NotFound));
+        assert!(matches!(listed_images(&root, vec![dir.path().to_owned()]),
+            Err(VisionGrepError::ListedPathNotFile { path }) if path == dir.path()));
+    }
+
+    #[test]
+    fn listed_images_are_relative_to_and_confined_to_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let root = SearchRoot::resolve(&nested).unwrap();
+        let inside = nested.join("a.jpg");
+        let outside = dir.path().join("b.jpg");
+        fs::write(&inside, []).unwrap();
+        fs::write(&outside, []).unwrap();
+        let listed = listed_images(&root, vec![inside]).unwrap();
+        assert_eq!(listed.files[0].relative_path, Path::new("a.jpg"));
+        assert!(matches!(
+            listed_images(&root, vec![outside]),
+            Err(VisionGrepError::ImageOutsideSearchRoot { .. })
+        ));
+    }
 
     #[test]
     fn resolving_a_missing_root_preserves_the_path_and_io_error() {

@@ -53,7 +53,7 @@ impl Fixture {
 
     fn search_command(&self, flags: &[&str]) -> Command {
         let mut command = self.command();
-        command.arg(QUERY).arg("./photos").args(flags);
+        command.arg(QUERY).arg("--dir").arg("./photos").args(flags);
         command
     }
 
@@ -70,6 +70,7 @@ impl Fixture {
         let output = self
             .command()
             .arg(QUERY)
+            .arg("--dir")
             .arg(corpus)
             .arg("--no-server")
             .output()
@@ -439,6 +440,7 @@ fn two_image_search_matches_server_for_results_and_closest() {
         command.args([
             "--image",
             "photos/ref.png",
+            "--dir",
             "./photos",
             "--image",
             "photos/blue.png",
@@ -480,6 +482,7 @@ fn relative_query_image_is_resolved_in_client_directory() {
         .command()
         .arg("--image")
         .arg(PathBuf::from("./photos").join(name))
+        .arg("--dir")
         .arg("./photos")
         .args(["--paths-only", "--threshold", "-1"])
         .output()
@@ -529,6 +532,7 @@ fn an_unusable_socket_path_does_not_break_one_shot_search() {
         .command()
         .env("XDG_CACHE_HOME", long_cache_path)
         .arg(QUERY)
+        .arg("--dir")
         .arg("./photos")
         .output()
         .unwrap();
@@ -607,6 +611,7 @@ fn one_server_searches_two_folders_with_client_relative_paths() {
         .command()
         .args([
             QUERY,
+            "--dir",
             "./other",
             "--paths-only",
             "--timing",
@@ -711,7 +716,7 @@ fn reindex_and_search_serialize_in_and_out_of_the_server() {
 
     let indexed = fixture
         .command()
-        .args(["index", "./photos"])
+        .args(["index", "--dir", "./photos"])
         .output()
         .unwrap();
     assert_status(&indexed, 0);
@@ -765,7 +770,7 @@ fn novel_text_search_completes_while_another_folder_is_indexing() {
     image.save(fixture.corpus.join("red.png")).unwrap();
     let prepared = fixture
         .command()
-        .args(["index", "./photos"])
+        .args(["index", "--dir", "./photos"])
         .output()
         .unwrap();
     assert_status(&prepared, 0);
@@ -777,7 +782,7 @@ fn novel_text_search_completes_while_another_folder_is_indexing() {
     }
     let mut indexing = fixture
         .command()
-        .args(["index", "./batch"])
+        .args(["index", "--dir", "./batch"])
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -797,7 +802,7 @@ fn novel_text_search_completes_while_another_folder_is_indexing() {
     }
     let novel = fixture
         .command()
-        .args(["a novel query", "./photos", "--threshold", "-1"])
+        .args(["a novel query", "--dir", "./photos", "--threshold", "-1"])
         .output()
         .unwrap();
     let still_indexing = indexing.try_wait().unwrap().is_none();
