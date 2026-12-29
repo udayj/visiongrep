@@ -5,7 +5,8 @@
 - **Breaking change.** Pass the directory with `--dir DIR` or `-d DIR` for searches and
   `visiongrep index`. The only positional search argument is the text query.
 - Use `--files0-from FILE` or `--files0-from -` to rank a NUL-separated list of paths from
-  a file or stdin. List searches re-embed images in-process without reading or writing an index.
+  a file or stdin. Without `--dir`, each run re-embeds the listed images.
+- Combine `--files0-from` with `-d DIR` to reuse and update DIR’s index while ranking only listed files.
 
 ## 0.6.1
 

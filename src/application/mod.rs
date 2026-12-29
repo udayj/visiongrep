@@ -33,7 +33,7 @@ pub(crate) enum CacheMode {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Candidates {
     Directory(PathBuf),
-    FileList(PathBuf),
+    FileList { list: PathBuf, dir: Option<PathBuf> },
 }
 
 pub(crate) struct SearchRequest {
@@ -205,45 +205,61 @@ pub(crate) fn search_with_models(
     let path_started = timing.start();
     let (root, paths) = match request.candidates() {
         Candidates::Directory(path) => (resolve_root(path)?, None),
-        Candidates::FileList(path) => {
-            let paths = read_file_list(path)?;
-            (SearchRoot::resolve(Path::new("/"))?, Some(paths))
+        Candidates::FileList { list, dir } => {
+            let paths = read_file_list(list)?;
+            let root = match dir {
+                Some(dir) => resolve_root(dir)?,
+                None => SearchRoot::resolve(Path::new("/"))?,
+            };
+            (root, Some((paths, dir)))
         }
     };
     let query = request.query.resolve()?;
     timing.record(Phase::PathValidationCanonicalization, path_started);
 
-    if let Some(paths) = paths {
+    if let Some((paths, dir)) = paths {
         let started = timing.start();
         let listed = listed_images(&root, paths)?;
         timing.record(Phase::RecursiveDiscoveryMetadata, started);
         timing.set_corpus_size(listed.files.len());
-        let mut ranking = search_without_cache(
-            &root,
-            &listed.files,
-            query,
-            request,
-            models,
-            on_event,
-            timing,
-        )?;
-        restore_paths(&mut ranking, &root, listed.supplied_paths)?;
-        return Ok(SearchOutcome {
-            ranking,
-            skipped_unsupported: listed.unsupported,
-            pending_query_write: None,
-        });
+        let mut outcome = match dir {
+            Some(_) => search_cached(
+                &root,
+                query,
+                request,
+                models,
+                CachedCandidates::Listed(&listed.files),
+                on_event,
+                timing,
+            )?,
+            None => search_without_cache(
+                &root,
+                &listed.files,
+                query,
+                request,
+                models,
+                on_event,
+                timing,
+            )?,
+        };
+        restore_paths(&mut outcome.ranking, &root, listed.supplied_paths)?;
+        outcome.skipped_unsupported = listed.unsupported;
+        return Ok(outcome);
     }
     if request.cache_mode == CacheMode::Disabled {
         let files = discover(&root, timing)?;
-        return Ok(SearchOutcome {
-            ranking: search_without_cache(&root, &files, query, request, models, on_event, timing)?,
-            skipped_unsupported: 0,
-            pending_query_write: None,
-        });
+        return search_without_cache(&root, &files, query, request, models, on_event, timing);
     }
 
-    search_cached(&root, query, request, models, snapshots, on_event, timing)
+    search_cached(
+        &root,
+        query,
+        request,
+        models,
+        CachedCandidates::Directory(snapshots),
+        on_event,
+        timing,
+    )
 }
 
 fn discover(
@@ -269,7 +285,7 @@ fn search_without_cache(
     models: &Models,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
-) -> Result<Ranking, VisionGrepError> {
+) -> Result<SearchOutcome, VisionGrepError> {
     timing.set_index_cache_state(CacheState::NotApplicable);
     timing.set_query_cache_state(CacheState::NotApplicable);
     let snapshot = if files.is_empty() {
@@ -291,7 +307,11 @@ fn search_without_cache(
         &mut |event| on_event(SearchEvent::Artifact(event)),
         timing,
     )?;
-    Ok(rank_query(root, &snapshot, prepared, request, timing).ranking)
+    Ok(SearchOutcome {
+        ranking: rank_query(root, &snapshot, prepared, request, timing).ranking,
+        skipped_unsupported: 0,
+        pending_query_write: None,
+    })
 }
 
 fn refresh_index(
@@ -344,9 +364,10 @@ pub(crate) fn prepare_index(
         },
         &mut timing,
     )?;
+    let files = discover(&root, &mut timing)?;
     current_snapshot(
         &root,
-        &location,
+        FileSet::WholeRoot(&files),
         &mut index,
         models,
         snapshots,
@@ -361,12 +382,17 @@ pub(crate) fn prepare_index(
     index.image_count()
 }
 
+enum CachedCandidates<'a> {
+    Directory(Option<&'a SnapshotCache>),
+    Listed(&'a [ImageFile]),
+}
+
 fn search_cached(
     root: &SearchRoot,
     query: ResolvedQuery<'_>,
     request: &SearchRequest,
     models: &Models,
-    snapshots: Option<&SnapshotCache>,
+    candidates: CachedCandidates<'_>,
     on_event: &mut impl FnMut(SearchEvent),
     timing: &mut TimingRecorder,
 ) -> Result<SearchOutcome, VisionGrepError> {
@@ -391,9 +417,32 @@ fn search_cached(
         return search_reindexed(root, query, request, index, models, on_event, timing);
     }
 
-    let snapshot = current_snapshot(
-        root, &location, &mut index, models, snapshots, on_event, timing,
-    )?;
+    let snapshot = match candidates {
+        CachedCandidates::Directory(snapshots) => {
+            let files = discover(root, timing)?;
+            current_snapshot(
+                root,
+                FileSet::WholeRoot(&files),
+                &mut index,
+                models,
+                snapshots,
+                on_event,
+                timing,
+            )?
+        }
+        CachedCandidates::Listed(files) => {
+            let indexed = current_snapshot(
+                root,
+                FileSet::Listed(files),
+                &mut index,
+                models,
+                None,
+                on_event,
+                timing,
+            )?;
+            Arc::new(indexed.subset(files))
+        }
+    };
     let prepared = query.prepare(
         root,
         &snapshot,
@@ -425,9 +474,18 @@ fn search_cached(
     })
 }
 
+/// Candidate files and how much of the search root they describe.
+#[derive(Clone, Copy)]
+enum FileSet<'a> {
+    /// Every image under the root, so rows for absent files are stale.
+    WholeRoot(&'a [ImageFile]),
+    /// Only listed images, so absent files say nothing about their rows.
+    Listed(&'a [ImageFile]),
+}
+
 fn current_snapshot(
     root: &SearchRoot,
-    location: &IndexLocation,
+    files: FileSet<'_>,
     index: &mut ImageIndex,
     models: &Models,
     snapshots: Option<&SnapshotCache>,
@@ -436,19 +494,21 @@ fn current_snapshot(
 ) -> Result<Arc<IndexSnapshot>, VisionGrepError> {
     // The index lock covers the version checks, snapshot reads, and reconciliation writes.
     let version = index.images_version()?;
-    let files = discover(root, timing)?;
-    let snapshot = match snapshots.and_then(|cache| cache.get(location.path(), version)) {
+    let snapshot = match snapshots.and_then(|cache| cache.get(index.path(), version)) {
         Some(hit) => hit,
         None => {
             let loaded = Arc::new(load_snapshot(index, root, timing)?);
             if let Some(cache) = snapshots {
-                cache.insert(location.path(), version, &loaded);
+                cache.insert(index.path(), version, &loaded);
             }
             loaded
         }
     };
     let detection_started = timing.start();
-    let plan = snapshot.plan_reconciliation(&files);
+    let plan = match files {
+        FileSet::WholeRoot(files) => snapshot.plan_reconciliation(files),
+        FileSet::Listed(files) => snapshot.plan_reconciliation(files).without_deletions(),
+    };
     timing.record(Phase::ChangedMissingImageDetection, detection_started);
     if plan.is_empty() {
         return Ok(snapshot);
@@ -463,7 +523,7 @@ fn current_snapshot(
     drop(snapshot);
     let snapshot = Arc::new(load_snapshot(index, root, timing)?);
     if let Some(cache) = snapshots {
-        cache.insert(location.path(), refreshed_version, &snapshot);
+        cache.insert(index.path(), refreshed_version, &snapshot);
     }
     Ok(snapshot)
 }

@@ -78,6 +78,17 @@ impl IndexSnapshot {
             .ok()
     }
 
+    /// Selects the rows of `files`, in their order, skipping files with no row.
+    pub(crate) fn subset(&self, files: &[ImageFile]) -> Self {
+        let mut subset = Self::default();
+        for file in files {
+            if let Some(row) = self.find(&file.relative_path) {
+                subset.push(file.clone(), &self.copy_embedding(row));
+            }
+        }
+        subset
+    }
+
     pub(crate) fn byte_size(&self) -> usize {
         size_of_val(self.embeddings.as_slice())
             + self
@@ -161,5 +172,13 @@ impl ReconciliationPlan {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.missing.is_empty() && self.stale_paths.is_empty()
+    }
+
+    /// Keeps rows that are absent from a file list, which covers only part of the root.
+    pub(crate) fn without_deletions(self) -> Self {
+        Self {
+            stale_paths: Vec::new(),
+            ..self
+        }
     }
 }
