@@ -98,6 +98,8 @@ Exit code 2 is an error: a bad argument, a missing folder, a failed model downlo
 
 Use `--files0-from -` for NUL-separated paths on stdin or
 `--files0-from list.bin` for a saved list. Relative paths use the current working directory.
+A missing file, a directory or an empty entry in the list is an error (exit code 2); files with
+unsupported extensions are skipped.
 Without `-d`, each run re-embeds every listed image. Whenever all files resolve inside one
 folder and you expect to run more than one query, add `-d DIR`. This reuses and updates the
 folder's index for faster repeat searches while ranking only the listed files.
