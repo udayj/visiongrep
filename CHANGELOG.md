@@ -1,12 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
-- **Breaking change.** Pass the directory with `--dir DIR` or `-d DIR` for searches and
-  `visiongrep index`. The only positional search argument is the text query.
-- Use `--files0-from FILE` or `--files0-from -` to rank a NUL-separated list of paths from
-  a file or stdin. Without `--dir`, each run re-embeds the listed images.
-- Combine `--files0-from` with `-d DIR` to reuse and update DIR’s index while ranking only listed files.
+- **Breaking change.** Pass the directory with `--dir DIR` or `-d DIR`, for searches and for
+  `visiongrep index`. The only positional search argument is the text query, so a stray second
+  positional is an error, with a hint to use `--dir` when no directory was given.
+- Search a list of files with `--files0-from FILE`, or `--files0-from -` for stdin. Paths are
+  NUL-separated, as printed by `fd -0`, `find -print0`, `git ls-files -z` or `visiongrep -0`, and
+  relative paths start in the current directory. Results keep the spelling you supplied. A
+  missing file, a directory or an empty entry is an error; files with unsupported extensions are
+  skipped and counted on stderr. Without `--dir`, the listed images are embedded in memory on
+  every run and no index is written.
+- Add `--dir DIR` to a list search to reuse and update DIR's index. Every listed path must resolve
+  inside DIR, only listed images are ranked, and new or changed listed images are added to the
+  index so repeat searches skip image inference. Rows for unlisted images are left alone; a full
+  directory search still cleans up deleted files.
+- List searches always run in-process. `--reindex` and `--no-cache` can't be combined with
+  `--files0-from`, and `--index-path` requires `--dir`.
 
 ## 0.6.1
 

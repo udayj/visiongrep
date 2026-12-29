@@ -13,8 +13,9 @@ like the three already in a mood board) and bad at opening four thousand files t
 visiongrep does the finding and leaves the choosing to the agent.
 
 Results are printed to stdout as plain text, JSON or NUL-separated paths, so they can go
-straight into `jq`, `xargs`, `cp` or anything else. Progress and errors go to stderr. Exit code 1
-means nothing matched and 2 means something went wrong.
+straight into `jq`, `xargs`, `cp` or anything else. It can also read a NUL-separated file list,
+from `fd`, `git ls-files` or an earlier visiongrep search, and rank only those images. Progress
+and errors go to stderr. Exit code 1 means nothing matched and 2 means something went wrong.
 
 The CLIP models run on your machine. They are downloaded once, about 375 MB, and after that
 searches work offline.
@@ -86,6 +87,8 @@ To find images by content, run `visiongrep "<description>" --dir <dir> --json --
 For images similar to a file, run `visiongrep --image <file> --dir <dir> --json`. For "more like
 these", pass several `--image` files. For "like this, but ...", combine text and `--image`.
 Add `--contact-sheet /tmp/sheet.png` and look at the sheet to check matches by number.
+To search only some files, pipe NUL-separated paths (`fd -0`, `git ls-files -z`) into
+`--files0-from -`, and add `--dir <dir>` when they all sit inside one folder.
 Exit code 1 means nothing matched. Read the closest score on stderr, then retry once with a
 different description or `--threshold 0.2`. If that still turns up nothing relevant, say the
 image isn't there; don't open images one by one. Never pass `--reindex`.
@@ -311,6 +314,6 @@ how to prepare them, and [benchmarks](benchmarks/README.md) for performance meas
 
 Releases are built by [dist](https://opensource.axo.dev/cargo-dist/) from
 `dist-workspace.toml`. Bump the version in `Cargo.toml`, update `CHANGELOG.md`, merge to `main`,
-then push a matching tag such as `v0.6.1`. The release workflow builds the three target archives,
+then push a matching tag such as `v0.7.0`. The release workflow builds the three target archives,
 the shell installer and checksums, and publishes them as a GitHub release. Run `dist generate`
 after changing the dist configuration or upgrading dist. The crate is not published to crates.io.
