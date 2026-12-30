@@ -1,6 +1,7 @@
 # Retrieval and performance foundation results
 
-Evidence recorded on 2026-08-31. Metrics in this report are corpus- and runner-specific; raw cosine
+The original foundation measurements date to 2026-08-31. The Core ML section adds results
+from 2026-12-30. Metrics in this report are corpus- and runner-specific. Raw cosine
 similarity is not a probability or confidence. The corresponding machine-readable summary is
 `results/remote_foundation.json`.
 
@@ -13,7 +14,7 @@ similarity is not a probability or confidence. The corresponding machine-readabl
 - Image discovery is sorted once and merge-walked against one ordered metadata query. Reconciliation
   and image updates remain transactional and retain native Unix path bytes and nanosecond mtimes.
 - Indexing uses at most four scoped preprocessing workers, ordered result restoration, batches of
-  eight, and one ONNX inference consumer. Channels and memory are bounded independently of corpus
+  eight, and one vision inference consumer. Channels and memory are bounded independently of corpus
   size; inference and batch-cardinality failures abort.
 - Ranking uses a deterministic bounded heap and retains exact score-descending/path-ascending tie
   semantics.
@@ -146,23 +147,83 @@ after the scenario run; scenario total-wall measurements are unaffected.
 
 ## Apple Silicon Core ML decision
 
-This section records a completed historical experiment. The dedicated GitHub Actions workflow was
-removed after the decision was made; the supporting scripts under `benchmarks/coreml/` remain for
-manual reproduction on real Apple Silicon.
+VisionGrep uses native Core ML for image embeddings on macOS. Linux retains the dynamic
+INT8 ONNX vision model. Text inference uses FP32 ONNX everywhere.
 
-Run `33380886290` used a real `macos-15` arm64 GitHub-hosted runner and 502 images over five repeated
-end-to-end samples. Core ML passed the correctness gate: maximum normalized-embedding error
-7.38e-7, minimum cosine 0.99999994, exact top-K paths/order, identical threshold/no-match decisions,
-and deterministic repeats.
+The earlier ONNX Runtime Core ML experiment (run `33380886290`) used a virtualized
+`macos-15` GitHub runner without a Neural Engine or direct access to the physical GPU.
+It measured 6.72 images/s versus 15.65 on CPU. On a physical M4 Pro, the native FP16
+ML Program with all compute units enabled preferred the Neural Engine for all 419
+assigned operations. The other 641 nodes were constants. This is the compute plan,
+not a hardware trace.
 
-| Provider | Median first index + query | Median throughput | Median peak RSS |
+### Indexing 500 photos on the M4 Pro
+
+Release builds `8f0474f` (INT8) and `0610b0f` (Core ML) each ran
+`visiongrep index --no-server --timing --dir DIR --index-path PATH` three times over
+the same 500 verified COCO photos. Every run used a fresh database and a warm model
+cache. Each database contained 500 images. The medians exclude downloads and first
+compilation, which takes about 3.5 seconds on this Mac.
+
+| Median time (ms) | CPU INT8 | Core ML FP16 |
+|---|---:|---:|
+| Path validation and canonicalization | 0.0329 | 0.0473 |
+| Recursive discovery and metadata | 1.0505 | 1.1787 |
+| Index lock wait | 0.0637 | 0.0619 |
+| Index open and schema initialization | 0.7974 | 0.9530 |
+| Stale entry reconciliation | 0.0004 | 0.0004 |
+| Changed or missing image detection | 0.0053 | 0.0054 |
+| Artifact validation | 0.2405 | 0.3502 |
+| Model lock wait | 0.0123 | 0.0103 |
+| Model session construction | 231.90 | 162.69 |
+| Decode | 791.98 | 801.89 |
+| Preprocessing | 1,030.11 | 1,053.39 |
+| Vision inference | 3,875.54 | 831.50 |
+| Database writes | 2.8681 | 3.0042 |
+| Cached vector loading and deserialization | 0.5873 | 0.5151 |
+| Index close | 0.0938 | 0.8845 |
+| **Wall time** | **4,676.83** | **1,580.32** |
+
+Wall time fell by **66.2%** (2.96× speedup). Decode and preprocessing accumulate
+time across parallel workers, so adding the phases overstates elapsed time.
+
+The release-mode `vision_batch_size_matrix` test measures encoder calls on synthetic
+tensors, with five timed samples per size. Core ML runs eight images per prediction.
+It pads short batches with zeros and splits larger requests into groups of eight.
+This improves bulk throughput at the cost of higher single-image latency.
+
+| Images per call | INT8 images/s | Core ML images/s | INT8 median ms | Core ML median ms |
+|---:|---:|---:|---:|---:|
+| 1 | 88.59 | 76.11 | 11.29 | 13.14 |
+| 2 | 100.57 | 147.97 | 19.89 | 13.52 |
+| 4 | 118.61 | 298.50 | 33.72 | 13.40 |
+| 8 | 129.43 | 624.67 | 61.81 | 12.81 |
+| 16 | 120.88 | 622.37 | 132.36 | 25.71 |
+
+### Retrieval quality
+
+The release package at `udayjjw/visiongrep` revision
+`aead7fa63462c04984843c9ecd10f000e8e0d867` matched the conversion spike on the
+500 photos. Against FP32 ONNX, normalized embeddings had minimum cosine 0.999173,
+mean cosine 0.999846 and maximum absolute error 0.009668. The synthetic golden
+fixtures use a separate 0.99 cosine floor on all platforms.
+
+The end-to-end Rust comparison used `python3 benchmarks/bench.py quality main HEAD`
+on `3f79643` and `0610b0f`. It covers 200 caption queries and 240 category queries.
+Differences use unrounded values. Lower is better for the two error rates.
+
+| Metric | INT8 | Core ML | Difference |
 |---|---:|---:|---:|
-| CPU ONNX | 32,074 ms | 15.65 images/s | 1,063,168 KiB |
-| Core ML | 74,687 ms | 6.72 images/s | 697,808 KiB |
+| Recall@1 | 0.6550 | 0.6600 | +0.0050 |
+| Recall@5 | 0.8700 | 0.8850 | +0.0150 |
+| Recall@10 | 0.9550 | 0.9550 | 0.0000 |
+| nDCG@10 | 0.7978 | 0.7989 | +0.0011 |
+| MRR@10 | 0.7480 | 0.7496 | +0.0015 |
+| Absent false positive rate | 0.3833 | 0.3917 | +0.0083 |
+| Present false negative rate | 0.1208 | 0.1042 | −0.0167 |
 
-Core ML is deferred: throughput was 57.1% lower and first-index wall time was 132.9% higher. The
-performance gate required either 20% higher throughput or 15% lower wall time. No Core ML production
-code or dependency is retained; CPU ONNX remains the reference.
+The exact ordered top ten agreed for 13.41% of queries. Aggregate recall stayed
+similar even though individual rankings changed.
 
 ## Optimization disposition
 
@@ -176,7 +237,7 @@ code or dependency is retained; CPU ONNX remains the reference.
 | Bounded top-K heap | Implemented | Exact semantics; up to 1.47x selection speedup at 100k |
 | Out-of-tree root-bound index | Implemented | Read-only-tree scenario and wrong-root tests |
 | Stream scoring from SQLite | Deferred | Keep the simpler materialized index API unless phase profiles show a material bottleneck |
-| Core ML production path | Measured, deferred | Correct, but substantially slower end to end on Apple Silicon |
+| Native Core ML vision | Implemented on macOS | 2.96× faster fresh indexing on the M4 Pro with cached models |
 | Filesystem-cache-cold claims | Blocked | Hosted runners provide no safe cache eviction mechanism |
 | ANN/HNSW, OCR, prompt expansion, multi-crop, GUI, daemon | Out of scope | Explicit branch scope |
 
@@ -184,8 +245,8 @@ code or dependency is retained; CPU ONNX remains the reference.
 
 Use the commands in `benchmarks/README.md` for the pinned corpus and system adapters. The canonical
 isolated workflow entry points are the `Model contract smoke test` and `Heavy retrieval and
-performance benchmark`. The Core ML workflow used for the historical experiment above is no longer
-present; its supporting scripts are retained for manual reproduction.
+performance benchmark`. For native model conversion and validation, see
+[Native Core ML vision encoder](../README.md#native-core-ml-vision-encoder).
 
 The Rust 1.89 quality gate is:
 

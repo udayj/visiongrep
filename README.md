@@ -17,8 +17,8 @@ straight into `jq`, `xargs`, `cp` or anything else. It can also read a NUL-separ
 from `fd`, `git ls-files` or an earlier visiongrep search, and rank only those images. Progress
 and errors go to stderr. Exit code 1 means nothing matched and 2 means something went wrong.
 
-The CLIP models run on your machine. They are downloaded once, about 375 MB, and after that
-searches work offline.
+The CLIP models run on your machine. The initial download is about 433 MB on macOS
+and 376 MB on Linux. After that, searches work offline.
 
 ## Install
 
@@ -217,10 +217,13 @@ Exit codes are `0` for matches, `1` for no matches and `2` for an operational or
 visiongrep index --dir ./photos
 ```
 
-`index` downloads any missing models, embeds new or changed images and prepares the optimized
-model graphs, without running a query. Afterwards the first search only has to embed its query.
+`index` downloads any missing models, embeds new or changed images and prepares the models
+without running a query. Afterwards the first search only has to embed its query.
 It accepts `--index-path PATH` and `--quiet`, exits `0` on success and `2` on error, and writes
-nothing to stdout. You can run it again at any time; unchanged images are skipped.
+nothing to stdout. You can run it again at any time. Unchanged images are skipped.
+
+Use `visiongrep index --dir ./photos --timing` to measure indexing in-process, including
+database writes. The JSON report goes to stderr. Add `--timing-file PATH` to save it instead.
 
 Progress is saved every 256 images, so an interrupted `index` or search carries on where it
 stopped when you run it again. An interrupted model download starts that file over. When stderr
@@ -242,21 +245,20 @@ The models are downloaded on first use into `$XDG_CACHE_HOME/visiongrep/models/`
 `~/.cache/visiongrep/models/` if `XDG_CACHE_HOME` is unset or empty. Once they are there,
 searches run offline.
 
-The image side is a DataComp CLIP vision model, about 119 MB, with dynamic INT8 quantization. The
-final projection and the first transformer block are kept in FP32. The text model and tokenizer
-add about 257 MB. The text model is FP32 and runs only over the query's own tokens rather than a
-fixed 77. If the vision model changes, existing indexes re-embed their images once on next use;
-if the text model changes, cached queries are re-embedded.
+On Apple Silicon, visiongrep uses native Core ML to run the FP16 DataComp CLIP vision
+model (176 MB). Core ML can use the Neural Engine, GPU and CPU. On an M4 Pro the
+compute plan preferred the Neural Engine for every compute operation. The first run
+compiles the model for your Mac, which takes a few seconds. Switching from the INT8
+model causes existing indexes to re-embed their images once on next use.
 
-The first time a model is loaded, visiongrep also saves an optimized ONNX graph for it under
-`models/optimized/`, and later processes reuse it to start faster. That first load pays for the
-optimization. On Apple Silicon the optimized vision and text graphs came to about 119 MB and
-254 MB, roughly 373 MB of extra disk; sizes vary by platform.
+On Linux, visiongrep uses the dynamic INT8 ONNX vision model (119 MB). The final projection
+and first transformer block stay in FP32. On both platforms the FP32 ONNX text model
+and tokenizer add about 257 MB. The text model processes only the query's own tokens.
 
-Optimized graphs are tied to the source model, the ONNX Runtime build and the local hardware. If
-one can't be used or saved, visiongrep falls back to the original model. Delete
-`models/optimized/` and the graphs are rebuilt the next time they're needed. `--no-cache` skips
-the SQLite index but still uses the cached models and graphs.
+Visiongrep keeps compiled Core ML models and optimized ONNX graphs in `models/optimized/`.
+A macOS update triggers recompilation. If the cache is unwritable, Core ML can load a
+temporary compilation. Deleting this directory causes the models to be prepared again on
+next use. `--no-cache` skips the SQLite index but still uses cached models.
 
 ## Shared server
 
