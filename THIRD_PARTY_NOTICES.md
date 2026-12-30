@@ -2,16 +2,16 @@
 
 ## DataComp OpenCLIP model
 
-VisionGrep downloads pinned ONNX format conversions of
+VisionGrep downloads pinned Core ML and ONNX conversions of
 [`laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K`](https://huggingface.co/laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K),
 a ViT-B/32 model trained by Mehdi Cherti on DataComp-1B using OpenCLIP. The
 upstream model is pinned at revision
 `4afec35ffe57a943d569ff7ee888061830164da8`, and its model card declares the
-model under the MIT license. The vision model is quantized from the rclip model
-repository's conversion at revision `17b9d07433aad73f70d338d8a1c7a4cef83887e0`;
-the text model is exported from the upstream OpenCLIP weights. The
-OpenCLIP copyright and
-permission notice is reproduced in
+model under the MIT license. The macOS FP16 Core ML vision model and the FP32
+ONNX text model are exported directly from those weights. The INT8 ONNX vision
+model for other platforms is quantized from the rclip model repository's conversion
+at revision `17b9d07433aad73f70d338d8a1c7a4cef83887e0`.
+The OpenCLIP copyright and permission notice is reproduced in
 [`third_party/OPENCLIP_LICENSE.txt`](third_party/OPENCLIP_LICENSE.txt).
 
 ## OpenAI CLIP tokenizer

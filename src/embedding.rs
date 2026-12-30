@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn cosine_scores_remain_close_to_openclip_with_quantized_vision() {
+    fn cosine_scores_remain_close_to_openclip() {
         let fixture: GoldenFixture = serde_json::from_str(DATACOMP_GOLDEN).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let model_paths = crate::model::model_paths().unwrap();

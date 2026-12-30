@@ -12,21 +12,41 @@ use crate::embedding::EmbeddingContract;
 use crate::error::VisionGrepError;
 use crate::timing::{ModelMetadata, Phase, TimingRecorder};
 
+#[cfg(target_os = "macos")]
+const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-coreml-fp16-v1";
+#[cfg(target_os = "macos")]
+const IMAGE_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;coreml=aead7fa63462c04984843c9ecd10f000e8e0d867;sha256=b31c5baaecebd1dcd551cf1355fd5a120485d56bfdf94a29aef21c03c4c3b5bb;precision=fp16;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization-jpeg-dct-scale-min-short-edge-512";
+#[cfg(target_os = "macos")]
+const VISION_MODEL_REVISION: &str = "aead7fa63462c04984843c9ecd10f000e8e0d867";
+// SHA-256 of the concatenated raw file digests in VISION_FILES order.
+#[cfg(target_os = "macos")]
+pub(super) const VISION_MODEL_SHA256: &str =
+    "b31c5baaecebd1dcd551cf1355fd5a120485d56bfdf94a29aef21c03c4c3b5bb";
+#[cfg(target_os = "macos")]
+const VISION_PATH: &str = "datacomp_vision_fp16.mlpackage";
+#[cfg(not(target_os = "macos"))]
+const VISION_PATH: &str = "datacomp_vision_int8.onnx";
+
 const VERIFIED_MANIFEST_VERSION: u32 = 1;
 const VERIFIED_MANIFEST_SUFFIX: &str = ".verified.json";
+#[cfg(not(target_os = "macos"))]
 const MODEL_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-vision-dynamic-int8-v1";
+#[cfg(not(target_os = "macos"))]
 const IMAGE_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=eb7afd0e67f255f36008bbd4b05cfcaeb47504f0;sha256=f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe;quant=dynamic-int8-v1;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization-jpeg-dct-scale-min-short-edge-512";
 const QUERY_EMBEDDING_CONTRACT: &str = "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source=4afec35ffe57a943d569ff7ee888061830164da8;onnx=a363c67cc2ef29f6f3c81fab976a8e47d3da2321;sha256=613d19de6184fc323d0d09b4c69001567233cf000c551ab5d48edce2f423f265;tokenizer_sha256=72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85;tokens=openclip-77-trim-eot";
 const OPENCLIP_MODEL_REVISION: &str = "4afec35ffe57a943d569ff7ee888061830164da8";
+#[cfg(not(target_os = "macos"))]
 const VISION_MODEL_REVISION: &str = "eb7afd0e67f255f36008bbd4b05cfcaeb47504f0";
 const TEXT_MODEL_REVISION: &str = "a363c67cc2ef29f6f3c81fab976a8e47d3da2321";
 const TOKENIZER_REVISION: &str = OPENCLIP_MODEL_REVISION;
 
+#[cfg(not(target_os = "macos"))]
 pub(super) const VISION_MODEL_SHA256: &str =
     "f6ae78a288ea20d48c0c6190200aa62dff66f5ccc4c7c2bb7f2d7999b4236ffe";
 pub(super) const TEXT_MODEL_SHA256: &str =
     "613d19de6184fc323d0d09b4c69001567233cf000c551ab5d48edce2f423f265";
 const TOKENIZER_SHA256: &str = "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85";
+#[cfg(not(target_os = "macos"))]
 const VISION_MODEL_SIZE: u64 = 118_843_779;
 const TEXT_MODEL_SIZE: u64 = 255_247_120;
 const TOKENIZER_SIZE: u64 = 2_224_081;
@@ -58,6 +78,7 @@ impl ArtifactSpec {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 const VISION_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP vision model",
     repository: "udayjjw/visiongrep",
@@ -66,6 +87,33 @@ const VISION_MODEL: ArtifactSpec = ArtifactSpec {
     sha256: VISION_MODEL_SHA256,
     size: VISION_MODEL_SIZE,
 };
+#[cfg(target_os = "macos")]
+const VISION_FILES: [ArtifactSpec; 3] = [
+    ArtifactSpec {
+        name: "Core ML manifest",
+        repository: "udayjjw/visiongrep",
+        revision: VISION_MODEL_REVISION,
+        file: "datacomp_vision_fp16.mlpackage/Manifest.json",
+        sha256: "e2e6ab23fa6501f1d1fdacdba7b608463daaca8a7ae93df1ec3c0e42cf1f532f",
+        size: 617,
+    },
+    ArtifactSpec {
+        name: "Core ML vision model",
+        repository: "udayjjw/visiongrep",
+        revision: VISION_MODEL_REVISION,
+        file: "datacomp_vision_fp16.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+        sha256: "636b79715ae3df93ff7fb82295912d0d8458939bcb610d69c3f9b8a27f223ff9",
+        size: 166_282,
+    },
+    ArtifactSpec {
+        name: "Core ML weights",
+        repository: "udayjjw/visiongrep",
+        revision: VISION_MODEL_REVISION,
+        file: "datacomp_vision_fp16.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        sha256: "ef924b204627d82a244da2a7e27fefff1c194473d3279ea1cc8ffe275268cb25",
+        size: 175_743_104,
+    },
+];
 const TEXT_MODEL: ArtifactSpec = ArtifactSpec {
     name: "CLIP text model",
     repository: "udayjjw/visiongrep",
@@ -109,7 +157,7 @@ pub(crate) struct ModelPaths {
 impl ModelPaths {
     pub(super) fn in_dir(model_dir: &Path) -> Self {
         Self {
-            vision_model: model_dir.join("datacomp_vision_int8.onnx"),
+            vision_model: model_dir.join(VISION_PATH),
             text_model: model_dir.join("datacomp_text_dynamic.onnx"),
             tokenizer: model_dir.join("datacomp_tokenizer.json"),
         }
@@ -117,9 +165,17 @@ impl ModelPaths {
 }
 
 pub(crate) enum ArtifactEvent {
-    DownloadStarted { artifact: &'static str },
-    ContentLength { bytes: u64 },
-    BytesRead { bytes: u64 },
+    #[cfg(target_os = "macos")]
+    CompilingVision,
+    DownloadStarted {
+        artifact: &'static str,
+    },
+    ContentLength {
+        bytes: u64,
+    },
+    BytesRead {
+        bytes: u64,
+    },
     DownloadFinished,
 }
 
@@ -163,6 +219,28 @@ pub(crate) fn ensure_vision_artifacts(
     timing: &mut TimingRecorder,
     verification: ArtifactVerification,
 ) -> Result<(), VisionGrepError> {
+    #[cfg(target_os = "macos")]
+    {
+        let parent = paths.vision_model.parent().ok_or_else(|| {
+            VisionGrepError::ArtifactDestinationWithoutParent {
+                path: paths.vision_model.clone(),
+            }
+        })?;
+        for spec in VISION_FILES {
+            ensure_artifact(
+                spec,
+                &parent.join(spec.file),
+                on_event,
+                timing,
+                verification,
+            )?;
+        }
+        if !super::vision::compiled_path(&paths.vision_model).is_dir() {
+            on_event(ArtifactEvent::CompilingVision);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
     ensure_artifact(
         VISION_MODEL,
         &paths.vision_model,
@@ -403,6 +481,11 @@ fn install_download(
             .ok_or_else(|| VisionGrepError::ArtifactDestinationWithoutParent {
                 path: destination.to_owned(),
             })?;
+    fs::create_dir_all(parent).map_err(|source| VisionGrepError::ArtifactFile {
+        operation: "creating artifact directory",
+        path: parent.to_owned(),
+        source,
+    })?;
     let mut temporary =
         NamedTempFile::new_in(parent).map_err(|source| VisionGrepError::ArtifactFile {
             operation: "creating temporary download",
@@ -526,9 +609,23 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn package_digest_covers_the_pinned_files() {
+        let mut digest = Sha256::new();
+        for spec in VISION_FILES {
+            assert!(Path::new(spec.file).starts_with(VISION_PATH));
+            for i in (0..64).step_by(2) {
+                digest.update([u8::from_str_radix(&spec.sha256[i..i + 2], 16).unwrap()]);
+            }
+        }
+        assert_eq!(format!("{:x}", digest.finalize()), VISION_MODEL_SHA256);
+    }
+
     #[test]
     fn artifact_urls_resolve_the_pinned_revision() {
         for (spec, url) in [
+            #[cfg(not(target_os = "macos"))]
             (
                 VISION_MODEL,
                 "https://huggingface.co/udayjjw/visiongrep/resolve/eb7afd0e67f255f36008bbd4b05cfcaeb47504f0/visual-int8-e.onnx",
@@ -550,6 +647,11 @@ mod tests {
     /// revision and digest they mention must match the artifacts actually installed.
     #[test]
     fn embedding_contracts_name_the_pinned_artifacts() {
+        #[cfg(target_os = "macos")]
+        let image = format!(
+            "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};coreml={VISION_MODEL_REVISION};sha256={VISION_MODEL_SHA256};precision=fp16;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization-jpeg-dct-scale-min-short-edge-512"
+        );
+        #[cfg(not(target_os = "macos"))]
         let image = format!(
             "openclip-vit-b-32-256-datacomp-s34b-b86k-v1;source={OPENCLIP_MODEL_REVISION};onnx={};sha256={};quant=dynamic-int8-v1;preprocess=rgb-short-edge-256-bicubic-center-crop-openai-clip-normalization-jpeg-dct-scale-min-short-edge-512",
             VISION_MODEL.revision, VISION_MODEL.sha256,

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- On Apple Silicon, use native Core ML for image embeddings. The first use downloads
+  the 176 MB FP16 vision model and compiles it for the Mac. Existing INT8 indexes
+  re-embed their images once. Linux keeps INT8 vision and all platforms keep FP32 ONNX text.
+- Add `--timing` and `--timing-file PATH` to `visiongrep index`. Timed indexing runs
+  in-process and reports database writes as well as image processing and inference.
+
 ## 0.7.0
 
 - **Breaking change.** Pass the directory with `--dir DIR` or `-d DIR`, for searches and for

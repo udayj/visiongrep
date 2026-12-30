@@ -66,6 +66,8 @@ impl Terminal {
             Event::BytesRead { bytes } => {
                 self.handle_artifact_event(ArtifactEvent::BytesRead { bytes })
             }
+            #[cfg(target_os = "macos")]
+            Event::CompilingVision => self.handle_artifact_event(ArtifactEvent::CompilingVision),
             Event::DownloadFinished => self.handle_artifact_event(ArtifactEvent::DownloadFinished),
         }
     }
@@ -224,6 +226,10 @@ impl Terminal {
                 if let Some(progress) = &self.progress {
                     progress.inc(bytes);
                 }
+            }
+            #[cfg(target_os = "macos")]
+            ArtifactEvent::CompilingVision => {
+                eprintln!("Compiling vision model for this Mac (one time)")
             }
             ArtifactEvent::DownloadFinished => self.finish_progress(),
         }

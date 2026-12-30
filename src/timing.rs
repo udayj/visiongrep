@@ -190,7 +190,7 @@ impl TimingRecorder {
                 // otherwise count toward the measured wall time.
                 total_memory_bytes: None,
                 onnx_runtime_version: "1.24.2",
-                execution_provider: "cpu",
+                execution_provider: crate::model::EXECUTION_PROVIDER,
                 build_profile: if cfg!(debug_assertions) {
                     "debug"
                 } else {

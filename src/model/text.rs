@@ -1,56 +1,22 @@
-use std::path::Path;
 use std::thread;
 
-use ndarray::{Array1, Array2, Array4, Axis};
+use ndarray::{Array1, Array2, Axis};
 use ort::session::Session;
 use ort::value::TensorRef;
 use tokenizers::TruncationParams;
 
-use super::artifacts::{ModelPaths, TEXT_MODEL_SHA256, VISION_MODEL_SHA256};
-use super::graph_cache;
+use super::artifacts::{ModelPaths, TEXT_MODEL_SHA256};
+use super::{load_session, require_file};
+
 use crate::embedding::EMBEDDING_DIM;
 use crate::error::VisionGrepError;
 use crate::timing::{Phase, TimingRecorder};
 
 const TEXT_TOKENS: usize = 77;
 
-pub(crate) struct VisionSession {
-    session: Session,
-}
-
 pub(crate) struct TextSession {
     session: Session,
     tokenizer: tokenizers::Tokenizer,
-}
-
-impl VisionSession {
-    pub(crate) fn load(paths: &ModelPaths) -> Result<Self, VisionGrepError> {
-        Ok(Self {
-            session: load_session(&paths.vision_model, VISION_MODEL_SHA256)?,
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run(&mut self, input: &Array4<f32>) -> Result<Vec<f32>, VisionGrepError> {
-        let mut embeddings = self.run_batch(input)?;
-        if embeddings.len() != 1 {
-            return Err(VisionGrepError::UnexpectedModelOutputShape {
-                expected: vec![1, EMBEDDING_DIM],
-                actual: vec![embeddings.len(), EMBEDDING_DIM],
-            });
-        }
-        Ok(embeddings.remove(0))
-    }
-
-    pub(crate) fn run_batch(
-        &mut self,
-        input: &Array4<f32>,
-    ) -> Result<Vec<Vec<f32>>, VisionGrepError> {
-        let batch_size = input.shape()[0];
-        let input = TensorRef::from_array_view(input)?;
-        let outputs = self.session.run(ort::inputs![input])?;
-        extract_embeddings(&outputs, batch_size)
-    }
 }
 
 impl TextSession {
@@ -88,8 +54,18 @@ impl TextSession {
         let input_ids = TensorRef::from_array_view(&input_ids)?;
         let inference_started = timing.start();
         let outputs = self.session.run(ort::inputs![input_ids])?;
-        let mut embeddings = extract_embeddings(&outputs, 1)?;
-        let embedding = embeddings.remove(0);
+        let value = outputs
+            .values()
+            .next()
+            .ok_or(VisionGrepError::MissingModelOutput)?;
+        let output = value.try_extract_array::<f32>()?;
+        if output.shape() != [1, EMBEDDING_DIM] {
+            return Err(VisionGrepError::UnexpectedModelOutputShape {
+                expected: vec![1, EMBEDDING_DIM],
+                actual: output.shape().to_vec(),
+            });
+        }
+        let embedding = output.iter().copied().collect();
         timing.record(Phase::TextInference, inference_started);
         Ok(embedding)
     }
@@ -135,58 +111,13 @@ fn configure_tokenizer(tokenizer: &mut tokenizers::Tokenizer) -> Result<(), toke
         .map(|_| ())
 }
 
-fn extract_embeddings(
-    outputs: &ort::session::SessionOutputs<'_>,
-    batch_size: usize,
-) -> Result<Vec<Vec<f32>>, VisionGrepError> {
-    let output_value = outputs
-        .values()
-        .next()
-        .ok_or(VisionGrepError::MissingModelOutput)?;
-    let output = output_value.try_extract_array::<f32>()?;
-    if output.shape() != [batch_size, EMBEDDING_DIM] {
-        return Err(VisionGrepError::UnexpectedModelOutputShape {
-            expected: vec![batch_size, EMBEDDING_DIM],
-            actual: output.shape().to_vec(),
-        });
-    }
-    let values = output.iter().copied().collect::<Vec<_>>();
-    let (embeddings, _) = values.as_chunks::<EMBEDDING_DIM>();
-    Ok(embeddings
-        .iter()
-        .map(|embedding| embedding.to_vec())
-        .collect())
-}
-
-/// Creates an optimized ONNX Runtime session for one model artifact.
-///
-/// Session ownership stays with the typed vision or text wrapper so runtime resources are released
-/// through ordinary RAII and are never hidden in global state.
-fn load_session(path: &Path, model_sha256: &str) -> Result<Session, VisionGrepError> {
-    require_file(path)?;
-    graph_cache::load_session(path, model_sha256)
-}
-
-fn require_file(path: &Path) -> Result<(), VisionGrepError> {
-    if path.exists() {
-        Ok(())
-    } else {
-        Err(VisionGrepError::ModelMissing {
-            path: path.to_owned(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
 
-    use ort::value::ValueType;
     use serde::Deserialize;
     use tokenizers::{Tokenizer, models::bpe::BPE};
 
     use super::*;
-    use crate::embedding::IMAGE_SIZE_USIZE;
 
     const GOLDEN_VECTORS: &str = include_str!("../../tests/fixtures/datacomp_golden.json");
 
@@ -268,84 +199,6 @@ mod tests {
         assert_eq!(ids.first(), Some(&START_OF_TEXT));
         assert_eq!(ids.last(), Some(&END_OF_TEXT));
         assert_eq!(input_ids(&ids).shape(), [1, TEXT_TOKENS]);
-    }
-
-    /// The current encoder declares a dynamic batch dimension, which is required before the
-    /// indexing pipeline may concatenate preprocessed image tensors.
-    #[test]
-    fn vision_model_contract_supports_dynamic_batches() {
-        let paths = crate::model::model_paths().unwrap();
-        let mut session = VisionSession::load(&paths).unwrap();
-        let input = session.session.inputs().first().unwrap();
-
-        let ValueType::Tensor { shape, .. } = input.dtype() else {
-            panic!("vision model input is not a tensor: {:?}", input.dtype());
-        };
-        assert_eq!(
-            &shape[..],
-            &[-1, 3, IMAGE_SIZE_USIZE as i64, IMAGE_SIZE_USIZE as i64]
-        );
-
-        let single = Array4::<f32>::zeros((1, 3, IMAGE_SIZE_USIZE, IMAGE_SIZE_USIZE));
-        let batched = Array4::<f32>::zeros((2, 3, IMAGE_SIZE_USIZE, IMAGE_SIZE_USIZE));
-
-        let expected = session.run(&single).unwrap();
-        let actual = session.run_batch(&batched).unwrap();
-        assert_eq!(actual.len(), 2);
-        for embedding in actual {
-            assert_eq!(embedding, expected);
-        }
-    }
-
-    /// Measures the pinned encoder directly; run in release mode with immutable artifacts.
-    #[test]
-    #[ignore = "release benchmark requiring the pinned CLIP vision model"]
-    fn vision_batch_size_matrix() {
-        let paths = crate::model::model_paths().unwrap();
-        let mut session = VisionSession::load(&paths).unwrap();
-        let samples = std::env::var("VISIONGREP_BATCH_SAMPLES")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(5);
-        assert!(samples > 0);
-
-        let mut reports = Vec::new();
-        for batch_size in [1, 2, 4, 8, 16] {
-            let input = Array4::from_shape_fn(
-                (batch_size, 3, IMAGE_SIZE_USIZE, IMAGE_SIZE_USIZE),
-                |(_, c, y, x)| {
-                    ((c * IMAGE_SIZE_USIZE * IMAGE_SIZE_USIZE + y * IMAGE_SIZE_USIZE + x) % 257)
-                        as f32
-                        / 128.0
-                        - 1.0
-                },
-            );
-            let expected = session.run_batch(&input).unwrap();
-            assert_eq!(expected.len(), batch_size);
-            assert!(expected.windows(2).all(|pair| pair[0] == pair[1]));
-
-            let mut elapsed_ms = Vec::with_capacity(samples);
-            for _ in 0..samples {
-                let started = Instant::now();
-                let actual = session.run_batch(&input).unwrap();
-                elapsed_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
-                assert_eq!(actual, expected);
-            }
-            elapsed_ms.sort_by(f64::total_cmp);
-            let p95_index = ((samples as f64 * 0.95).ceil() as usize)
-                .saturating_sub(1)
-                .min(samples - 1);
-            let median_ms = elapsed_ms[samples / 2];
-            reports.push(serde_json::json!({
-                "batch_size": batch_size,
-                "samples": samples,
-                "median_ms": median_ms,
-                "p95_ms": elapsed_ms[p95_index],
-                "median_images_per_second": batch_size as f64 * 1_000.0 / median_ms,
-            }));
-        }
-
-        println!("{}", serde_json::to_string(&reports).unwrap());
     }
 
     /// Uses shared installed artifacts and checked-in reference vectors without downloading.

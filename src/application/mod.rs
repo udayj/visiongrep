@@ -351,10 +351,19 @@ pub(crate) fn prepare_index(
     models: &Models,
     snapshots: Option<&SnapshotCache>,
     on_event: &mut impl FnMut(SearchEvent),
+    timing: &mut TimingRecorder,
 ) -> Result<usize, VisionGrepError> {
-    let mut timing = TimingRecorder::new(false, crate::model::timing_metadata());
+    let started = timing.start();
     let root = resolve_root(path)?;
+    timing.record(Phase::PathValidationCanonicalization, started);
     let location = IndexLocation::resolve(root.filesystem_path(), index_path)?;
+    if timing.is_enabled() {
+        timing.set_index_cache_state(if ImageIndex::exists(&location) {
+            CacheState::Hit
+        } else {
+            CacheState::Absent
+        });
+    }
     let mut index = ImageIndex::open(
         &location,
         root.filesystem_path(),
@@ -362,9 +371,9 @@ pub(crate) fn prepare_index(
         || {
             on_event(SearchEvent::WaitingForIndex);
         },
-        &mut timing,
+        timing,
     )?;
-    let files = discover(&root, &mut timing)?;
+    let files = discover(&root, timing)?;
     current_snapshot(
         &root,
         FileSet::WholeRoot(&files),
@@ -372,14 +381,18 @@ pub(crate) fn prepare_index(
         models,
         snapshots,
         on_event,
-        &mut timing,
+        timing,
     )?;
     models.with_text(
         &mut |event| on_event(SearchEvent::Artifact(event)),
-        &mut timing,
+        timing,
         |_, _| Ok(()),
     )?;
-    index.image_count()
+    let count = index.image_count()?;
+    let started = timing.start();
+    drop(index);
+    timing.record(Phase::IndexClose, started);
+    Ok(count)
 }
 
 enum CachedCandidates<'a> {
