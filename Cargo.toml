@@ -27,6 +27,11 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 walkdir = "2.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+block2 = "=0.6.2"
+objc2 = "=0.6.5"
+objc2-core-ml = { version = "=0.3.2", default-features = false, features = ["std", "block2", "MLDictionaryFeatureProvider", "MLFeatureProvider", "MLFeatureValue", "MLModel", "MLModelConfiguration", "MLModel_MLModelCompilation", "MLMultiArray"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSProcessInfo", "NSString", "NSURL", "NSValue"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFDictionary", "CFNumber", "CFString", "CFURL", "std"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-image-io = { version = "=0.3.2", default-features = false, features = ["CGImageProperties", "CGImageSource", "objc2-core-graphics"] }

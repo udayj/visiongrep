@@ -92,6 +92,37 @@ pub(crate) enum EmbeddingError {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VisionGrepError {
+    #[cfg(target_os = "macos")]
+    #[error("Core ML compile failed for {path} ({domain} {code}): {description}")]
+    CoreMlCompile {
+        path: PathBuf,
+        domain: String,
+        code: isize,
+        description: String,
+    },
+    #[cfg(target_os = "macos")]
+    #[error("Core ML load failed for {path} ({domain} {code}): {description}")]
+    CoreMlLoad {
+        path: PathBuf,
+        domain: String,
+        code: isize,
+        description: String,
+    },
+    #[cfg(target_os = "macos")]
+    #[error("Core ML prediction failed for {path} ({domain} {code}): {description}")]
+    CoreMlPrediction {
+        path: PathBuf,
+        domain: String,
+        code: isize,
+        description: String,
+    },
+    #[cfg(target_os = "macos")]
+    #[error("invalid Core ML file URL for {path}")]
+    CoreMlPath { path: PathBuf },
+    #[cfg(target_os = "macos")]
+    #[error("invalid Core ML tensor: {reason}")]
+    CoreMlTensor { reason: &'static str },
+
     #[error("too many results for contact sheet {path} ({count})")]
     ContactSheetTooLarge { path: PathBuf, count: usize },
 

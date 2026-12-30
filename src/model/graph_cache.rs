@@ -1,9 +1,9 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+use super::compiled_cache::{self, CacheBuildLock};
 use ort::execution_providers::CPUExecutionProvider;
 use ort::session::{Session, builder::GraphOptimizationLevel};
-use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 use crate::error::VisionGrepError;
@@ -144,8 +144,7 @@ struct CacheIdentity<'a> {
 }
 
 fn cache_key(identity: CacheIdentity<'_>) -> String {
-    let mut hasher = Sha256::new();
-    for component in [
+    compiled_cache::key(&[
         &identity.format_version.to_string(),
         identity.source_sha256,
         identity.runtime_build,
@@ -154,11 +153,7 @@ fn cache_key(identity: CacheIdentity<'_>) -> String {
         identity.os,
         identity.arch,
         identity.hardware,
-    ] {
-        hasher.update(component.as_bytes());
-        hasher.update([0]);
-    }
-    format!("{:x}", hasher.finalize())
+    ])
 }
 
 #[cfg(all(
@@ -270,32 +265,15 @@ fn detected_cpu_features() -> String {
     .join(",")
 }
 
-struct CacheBuildLock {
-    _file: File,
-}
-
-impl CacheBuildLock {
-    fn acquire(path: &Path) -> Option<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .ok()?;
-        file.try_lock().ok()?;
-        Some(Self { _file: file })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier};
 
-    use ndarray::{Array2, Array4};
+    use ndarray::Array2;
     use ort::value::TensorRef;
 
     use super::*;
+    #[cfg(not(target_os = "macos"))]
     use crate::embedding::IMAGE_SIZE_USIZE;
 
     fn identity<'a>(source: &'a str, runtime: &'a str, hardware: &'a str) -> CacheIdentity<'a> {
@@ -365,17 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_build_lock_allows_only_one_builder() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("model.lock");
-        let first = CacheBuildLock::acquire(&path).unwrap();
-
-        assert!(CacheBuildLock::acquire(&path).is_none());
-        drop(first);
-        assert!(CacheBuildLock::acquire(&path).is_some());
-    }
-
-    #[test]
     fn unsupported_or_unidentifiable_platforms_skip_cache() {
         if platform_compatibility().is_none() {
             let model = Path::new("model.onnx");
@@ -414,8 +381,9 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn vision_output(session: &mut Session) -> Vec<f32> {
-        let input = Array4::<f32>::zeros((1, 3, IMAGE_SIZE_USIZE, IMAGE_SIZE_USIZE));
+        let input = ndarray::Array4::<f32>::zeros((1, 3, IMAGE_SIZE_USIZE, IMAGE_SIZE_USIZE));
         let input = TensorRef::from_array_view(&input).unwrap();
         let outputs = session.run(ort::inputs![input]).unwrap();
         outputs
@@ -480,16 +448,19 @@ mod tests {
         let mut cached_after_concurrency = load_cached_model(&text_cache).unwrap();
         assert_eq!(text_output(&mut cached_after_concurrency), expected_text);
 
-        let mut baseline_vision = load_source_model(&paths.vision_model).unwrap();
-        let expected_vision = vision_output(&mut baseline_vision);
-        let vision_cache = directory.path().join("vision.onnx");
-        let mut created_vision =
-            load_session_with_cache(&paths.vision_model, &vision_cache).unwrap();
-        assert!(vision_cache.metadata().unwrap().len() > 0);
-        assert_eq!(vision_output(&mut created_vision), expected_vision);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut baseline_vision = load_source_model(&paths.vision_model).unwrap();
+            let expected_vision = vision_output(&mut baseline_vision);
+            let vision_cache = directory.path().join("vision.onnx");
+            let mut created_vision =
+                load_session_with_cache(&paths.vision_model, &vision_cache).unwrap();
+            assert!(vision_cache.metadata().unwrap().len() > 0);
+            assert_eq!(vision_output(&mut created_vision), expected_vision);
 
-        let mut cached_vision =
-            load_session_with_cache(&paths.vision_model, &vision_cache).unwrap();
-        assert_eq!(vision_output(&mut cached_vision), expected_vision);
+            let mut cached_vision =
+                load_session_with_cache(&paths.vision_model, &vision_cache).unwrap();
+            assert_eq!(vision_output(&mut cached_vision), expected_vision);
+        }
     }
 }

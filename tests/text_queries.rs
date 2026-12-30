@@ -11,11 +11,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
 const QUERY: &str = "a red and blue picture";
-const ARTIFACTS: [&str; 3] = [
-    "datacomp_vision_int8.onnx",
-    "datacomp_text_dynamic.onnx",
-    "datacomp_tokenizer.json",
-];
+const TEXT: [&str; 2] = ["datacomp_text_dynamic.onnx", "datacomp_tokenizer.json"];
 
 struct Fixture {
     scratch: tempfile::TempDir,
@@ -47,7 +43,8 @@ impl Fixture {
 
     fn with_models() -> Self {
         let fixture = Self::with_images();
-        model_cache::link_models(&fixture.cache, &ARTIFACTS);
+        model_cache::link_models(&fixture.cache, model_cache::VISION);
+        model_cache::link_models(&fixture.cache, &TEXT);
         fixture
     }
 
@@ -204,7 +201,7 @@ fn assert_status(output: &Output, expected: i32) {
 }
 
 #[test]
-#[ignore = "downloads the pinned models (about 375 MB); requires network access"]
+#[ignore = "downloads the pinned models; requires network access"]
 fn text_query_without_index_or_models_downloads_and_caches_artifacts() {
     let fixture = Fixture::with_images();
     assert!(!fixture.index().exists());
@@ -218,16 +215,16 @@ fn text_query_without_index_or_models_downloads_and_caches_artifacts() {
         .env("XDG_CACHE_HOME", &fixture.cache);
     let fresh = fixture.run_search(command, &[]);
     assert_eq!(fresh.results.len(), 2);
-    assert_eq!(fresh.invocations("artifact_download"), 3);
+    assert_eq!(
+        fresh.invocations("artifact_download"),
+        (model_cache::VISION.len() + TEXT.len()) as u64
+    );
     assert_eq!(indexed_images(&fixture.index()).len(), 2);
     assert_eq!(cached_queries(&fixture.index()), [QUERY]);
-    for name in ARTIFACTS {
+    for name in model_cache::VISION.iter().chain(&TEXT) {
         let path = fixture.cache.join("visiongrep/models").join(name);
         assert!(path.is_file());
-        assert!(
-            path.with_file_name(format!("{name}.verified.json"))
-                .is_file()
-        );
+        assert!(path.with_added_extension("verified.json").is_file());
     }
     let repeated = fixture.search(QUERY, &[]);
     repeated.assert_inference(0, 0);
@@ -294,13 +291,25 @@ fn index_command_prepares_images_and_models_so_the_first_search_only_embeds_text
     assert_eq!(indexed_images(&fixture.index()).len(), 2);
     assert!(cached_queries(&fixture.index()).is_empty());
     let optimized = fixture.cache.join("visiongrep/models/optimized");
-    let graphs = fs::read_dir(optimized)
+    let graphs = fs::read_dir(&optimized)
         .unwrap()
         .filter(|entry| {
             entry.as_ref().unwrap().path().extension() == Some(std::ffi::OsStr::new("onnx"))
         })
         .count();
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(graphs, 2, "expected optimized vision and text graphs");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(graphs, 1);
+        assert!(stderr.contains("Compiling vision model for this Mac"));
+        assert!(fs::read_dir(optimized).unwrap().any(|e| {
+            e.unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "mlmodelc")
+        }));
+    }
 
     let first = fixture.search(QUERY, &[]);
     first.assert_inference(0, 1);
@@ -679,7 +688,8 @@ fn nine_images_survive_full_and_partial_vision_batches_with_and_without_cache() 
 #[test]
 fn ingestion_persists_images_on_both_sides_of_the_database_batch_boundary() {
     let fixture = Fixture::empty();
-    model_cache::link_models(&fixture.cache, &ARTIFACTS);
+    model_cache::link_models(&fixture.cache, model_cache::VISION);
+    model_cache::link_models(&fixture.cache, &TEXT);
     let first = fixture.corpus.join("000.png");
     let last = fixture.corpus.join("256.png");
     write_image(&first, Rgb([240, 20, 30]));

@@ -2,6 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
+pub(super) const VISION: &[&str] = &[
+    "datacomp_vision_fp16.mlpackage/Manifest.json",
+    "datacomp_vision_fp16.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+    "datacomp_vision_fp16.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+];
+#[cfg(not(target_os = "macos"))]
+pub(super) const VISION: &[&str] = &["datacomp_vision_int8.onnx"];
+
 /// Shares installed model bytes while keeping each test's cache writes isolated.
 pub(super) fn link_models(cache: &Path, artifacts: &[&str]) {
     let installed_cache = match std::env::var_os("XDG_CACHE_HOME").filter(|path| !path.is_empty()) {
@@ -17,7 +26,9 @@ pub(super) fn link_models(cache: &Path, artifacts: &[&str]) {
             "missing {}; run cargo build and sh scripts/prepare-test-models.sh first",
             source.display(),
         );
-        std::os::unix::fs::symlink(source.canonicalize().unwrap(), models.join(name)).unwrap();
+        let destination = models.join(name);
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(source.canonicalize().unwrap(), destination).unwrap();
     }
 }
 

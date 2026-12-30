@@ -123,13 +123,23 @@ pub(super) struct ResultItem {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Event {
     WaitingForIndex,
-    IndexStarted { total: u64 },
+    IndexStarted {
+        total: u64,
+    },
     ImageProcessed,
     ImageSkipped(String),
     IndexFinished,
-    DownloadStarted { artifact: String },
-    ContentLength { bytes: u64 },
-    BytesRead { bytes: u64 },
+    DownloadStarted {
+        artifact: String,
+    },
+    ContentLength {
+        bytes: u64,
+    },
+    BytesRead {
+        bytes: u64,
+    },
+    #[cfg(target_os = "macos")]
+    CompilingVision,
     DownloadFinished,
 }
 
@@ -158,6 +168,8 @@ impl From<ArtifactEvent> for Event {
             },
             ArtifactEvent::ContentLength { bytes } => Self::ContentLength { bytes },
             ArtifactEvent::BytesRead { bytes } => Self::BytesRead { bytes },
+            #[cfg(target_os = "macos")]
+            ArtifactEvent::CompilingVision => Self::CompilingVision,
             ArtifactEvent::DownloadFinished => Self::DownloadFinished,
         }
     }

@@ -1,8 +1,11 @@
 mod artifacts;
+mod compiled_cache;
 mod graph_cache;
-mod runtime;
+mod text;
+mod vision;
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use artifacts::ModelPaths;
@@ -10,11 +13,32 @@ pub(crate) use artifacts::{
     ArtifactEvent, ArtifactVerification, cache_dir, embedding_contract, model_paths,
     timing_metadata,
 };
-pub(crate) use runtime::{TextSession, VisionSession};
+use ort::session::Session;
+pub(crate) use text::TextSession;
+pub(crate) use vision::{EXECUTION_PROVIDER, VisionSession};
 
 use crate::embedding::NormalizedEmbedding;
 use crate::error::VisionGrepError;
 use crate::timing::{ModelSessionStates, Phase, SessionState, TimingRecorder};
+
+/// Creates an optimized ONNX Runtime session for one model artifact.
+///
+/// Session ownership stays with the typed vision or text wrapper so runtime resources are released
+/// through ordinary RAII and are never hidden in global state.
+fn load_session(path: &Path, model_sha256: &str) -> Result<Session, VisionGrepError> {
+    require_file(path)?;
+    graph_cache::load_session(path, model_sha256)
+}
+
+fn require_file(path: &Path) -> Result<(), VisionGrepError> {
+    if path.exists() {
+        Ok(())
+    } else {
+        Err(VisionGrepError::ModelMissing {
+            path: path.to_owned(),
+        })
+    }
+}
 
 const QUERY_CACHE_CAPACITY: usize = 1024;
 

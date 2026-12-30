@@ -162,13 +162,10 @@ impl Fixture {
 
     fn with_models() -> Self {
         let fixture = Self::new();
+        model_cache::link_models(&fixture.cache, model_cache::VISION);
         model_cache::link_models(
             &fixture.cache,
-            &[
-                "datacomp_vision_int8.onnx",
-                "datacomp_text_dynamic.onnx",
-                "datacomp_tokenizer.json",
-            ],
+            &["datacomp_text_dynamic.onnx", "datacomp_tokenizer.json"],
         );
         fixture
     }
