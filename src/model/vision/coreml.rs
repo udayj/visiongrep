@@ -380,17 +380,31 @@ mod tests {
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
 
+    /// A batched image must match the same image run alone. The Neural Engine gives bit-identical
+    /// rows, but CPU and GPU fallbacks (as on CI runners without a Neural Engine) may round
+    /// differently by batch position, so compare with a tolerance far tighter than the gap
+    /// between distinct test images.
     #[test]
     fn embeddings_are_independent_of_position_and_padding() {
+        const SAME_IMAGE: f32 = 0.9999;
+        const DISTINCT_IMAGES: f32 = 0.99;
+
         let paths = crate::model::model_paths().unwrap();
         let mut model = VisionSession::load(&paths).unwrap();
+        // Each image has its own stripe frequencies, so a swapped or leaked row is obvious.
         let input = Array4::from_shape_fn((16, 3, SIDE, SIDE), |(i, c, y, x)| {
-            ((x + y + c + 17 * i) % 257) as f32 / 128. - 1.
+            ((x * (i + 1) + y * (16 - i) + c * 37 * i) % 64) as f32 / 32. - 1.
         });
         let expected: Vec<_> = input
             .axis_iter(Axis(0))
             .map(|row| model.run(&row.insert_axis(Axis(0)).to_owned()).unwrap())
             .collect();
+        for (i, left) in expected.iter().enumerate() {
+            for right in &expected[i + 1..] {
+                assert!(cosine(left, right) < DISTINCT_IMAGES);
+            }
+        }
+
         for n in [1, 8, 9, 16] {
             let mut batch = input
                 .slice_axis(Axis(0), ndarray::Slice::from(..n))
@@ -398,7 +412,19 @@ mod tests {
             batch.invert_axis(Axis(0));
             let embeddings = model.run_batch(&batch).unwrap();
             assert_eq!(embeddings.len(), n);
-            assert!(embeddings.iter().eq(expected[..n].iter().rev()));
+            for (actual, expected) in embeddings.iter().zip(expected[..n].iter().rev()) {
+                let similarity = cosine(actual, expected);
+                assert!(
+                    similarity >= SAME_IMAGE,
+                    "batch of {n}: cosine {similarity}"
+                );
+            }
         }
+    }
+
+    fn cosine(left: &[f32], right: &[f32]) -> f32 {
+        let dot: f32 = left.iter().zip(right).map(|(l, r)| l * r).sum();
+        let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();
+        dot / (norm(left) * norm(right))
     }
 }
