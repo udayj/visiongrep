@@ -17,7 +17,6 @@ use objc2_core_ml::{
     MLModelConfiguration, MLMultiArray, MLMultiArrayDataType,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSProcessInfo, NSString, NSURL};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
 
 use crate::embedding::{EMBEDDING_DIM, IMAGE_SIZE_USIZE as SIDE};
 use crate::error::VisionGrepError;
@@ -93,8 +92,11 @@ impl Compilation {
         let staged = stage.path().join("model.mlmodelc");
         // Keep the original available if either publishing or loading the copy fails.
         copy_directory(&self.0, &staged)?;
-        renameat_with(CWD, &staged, CWD, destination, RenameFlags::NOREPLACE)?;
-        Ok(())
+        // The caller's build lock prevents another publisher racing this check and rename.
+        if destination.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(&staged, destination)
     }
 }
 

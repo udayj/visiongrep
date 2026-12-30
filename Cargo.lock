@@ -2846,7 +2846,6 @@ dependencies = [
  "rayon",
  "reqwest",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
