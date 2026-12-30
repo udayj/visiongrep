@@ -99,6 +99,27 @@ The operator needs EC2 run, describe and terminate permissions; `iam:PassRole`
 for the worker profile and Scheduler role; Scheduler create and list; and S3
 read access to the bucket's `runs/` prefix.
 
+## Native Core ML vision encoder
+
+On macOS, run `python3 benchmarks/bench.py prepare` for the 500 images, ONNX
+references and tokenizer. Download
+[`open_clip_model.safetensors`](https://huggingface.co/laion/CLIP-ViT-B-32-256x256-DataComp-s34B-b86K/resolve/4afec35ffe57a943d569ff7ee888061830164da8/open_clip_model.safetensors)
+to the directory below. Both scripts pin their Python dependencies for `uv`.
+
+```sh
+root="$HOME/.cache/visiongrep-bench/coreml-native"
+uv run benchmarks/model_contract/convert_coreml.py \
+    --openclip-weights "$root/open_clip_model.safetensors" --output-dir "$root/release"
+uv run benchmarks/model_contract/evaluate_coreml.py \
+    "$root/release/datacomp_vision_fp16.mlpackage"
+```
+
+Conversion verifies the weights, writes a new batch-8 FP16 ML Program for macOS 12
+and prints file sizes and SHA-256 hashes. Keep the exact package you evaluate because
+manifest UUIDs and the conversion date affect the hashes. Evaluation needs macOS 14.4 or later
+for the compute plan. It compares Core ML and INT8 against FP32 and measures
+compile, cached load and prediction times for each compute unit setting.
+
 ## Text encoder
 
 VisionGrep's text model is an FP32 dynamic-sequence export of the OpenCLIP text tower.
