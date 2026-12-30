@@ -40,8 +40,15 @@ fn run() -> Result<ExitStatus, VisionGrepError> {
             path,
             index_path,
             quiet,
+            timing,
         }) => {
-            crate::cli::index(&path, index_path.as_deref(), quiet, no_server)?;
+            crate::cli::index(
+                &path,
+                index_path.as_deref(),
+                quiet,
+                no_server,
+                timing.into_destination(),
+            )?;
             return Ok(ExitStatus::Found);
         }
         Some(Subcommands::Server {

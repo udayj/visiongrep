@@ -250,6 +250,33 @@ fn text_query_without_index_builds_index_with_installed_models() {
 }
 
 #[test]
+fn index_timing_records_ingestion_without_query_work() {
+    let fixture = Fixture::with_models();
+    let output = fixture
+        .command()
+        .args(["index", "--quiet", "--timing", "--dir"])
+        .arg(&fixture.corpus)
+        .output()
+        .unwrap();
+    assert_status(&output, 0);
+    assert!(output.stdout.is_empty());
+    let report: Timing = serde_json::from_slice(&output.stderr).unwrap();
+    let phases = |name| {
+        report
+            .phases
+            .iter()
+            .find(|p| p.phase == name)
+            .map_or(0, |p| p.invocations)
+    };
+    assert_eq!(phases("image_decoding"), 2);
+    assert_eq!(phases("image_preprocessing"), 2);
+    assert_eq!(phases("vision_inference"), 1);
+    assert_eq!(phases("database_writes"), 1);
+    assert_eq!(phases("index_close"), 1);
+    assert_eq!(phases("text_inference"), 0);
+}
+
+#[test]
 fn index_command_prepares_images_and_models_so_the_first_search_only_embeds_text() {
     let fixture = Fixture::with_models();
     let output = fixture

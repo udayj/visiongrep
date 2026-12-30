@@ -299,7 +299,15 @@ fn execute(
         }
         Request::Index(target) => {
             let (root, index) = target.into_paths()?;
-            let count = prepare_index(&root, Some(&index), models, Some(snapshots), on_event)?;
+            let mut timing = TimingRecorder::new(false, crate::model::timing_metadata());
+            let count = prepare_index(
+                &root,
+                Some(&index),
+                models,
+                Some(snapshots),
+                on_event,
+                &mut timing,
+            )?;
             Ok((Response::Indexed(count), None))
         }
         Request::Stop => {

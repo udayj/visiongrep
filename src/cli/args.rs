@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use clap::{ArgGroup, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 
 use super::terminal::OutputFormat;
 use crate::application::{CacheMode, Candidates, Query, References, SearchRequest};
@@ -144,9 +144,15 @@ pub(crate) struct Cli {
     )]
     verify_models: bool,
 
+    #[command(flatten)]
+    timing: TimingArgs,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct TimingArgs {
     #[arg(
         long = "timing",
-        help = "Write one machine-readable phase timing report to stderr"
+        help = "Write a machine-readable phase timing report to stderr (index runs in-process)"
     )]
     timing: bool,
 
@@ -159,10 +165,19 @@ pub(crate) struct Cli {
     timing_file: Option<PathBuf>,
 }
 
+impl TimingArgs {
+    pub(crate) fn into_destination(self) -> Option<TimingDestination> {
+        self.timing
+            .then(|| TimingDestination::new(self.timing_file))
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Subcommands {
     /// Index a directory and prepare both models without searching
     Index {
+        #[command(flatten)]
+        timing: TimingArgs,
         #[arg(long, value_name = "PATH", help = "Store the index at PATH")]
         index_path: Option<PathBuf>,
         #[arg(short = 'q', long = "quiet", help = "Suppress progress output")]
@@ -324,9 +339,7 @@ impl Cli {
             contact_sheet: self.contact_sheet,
             output_format,
             quiet: self.quiet,
-            timing_destination: self
-                .timing
-                .then(|| TimingDestination::new(self.timing_file)),
+            timing_destination: self.timing.into_destination(),
         })
     }
 }
@@ -484,6 +497,7 @@ mod tests {
             path,
             index_path,
             quiet,
+            timing,
         }) = cli.subcommand
         else {
             panic!("expected the index subcommand");
@@ -491,6 +505,7 @@ mod tests {
         assert_eq!(path, PathBuf::from("photos"));
         assert_eq!(index_path, Some(PathBuf::from("photos.db")));
         assert!(quiet);
+        assert!(timing.into_destination().is_none());
         for args in [
             vec!["visiongrep", "index"],
             vec!["visiongrep", "index", "photos"],
@@ -499,6 +514,39 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "accepted {args:?}");
         }
+    }
+
+    #[test]
+    fn index_accepts_timing_to_stderr_or_file() {
+        for file in [None, Some("report.json")] {
+            let mut args = vec!["visiongrep", "index", "--dir", "photos", "--timing"];
+            if let Some(path) = file {
+                args.extend(["--timing-file", path]);
+            }
+            let Some(Subcommands::Index { timing, .. }) =
+                Cli::try_parse_from(args).unwrap().subcommand
+            else {
+                panic!("expected index");
+            };
+            match timing.into_destination().unwrap() {
+                TimingDestination::Stderr => assert!(file.is_none()),
+                TimingDestination::File(path) => assert_eq!(Some(path), file.map(PathBuf::from)),
+            }
+        }
+    }
+
+    #[test]
+    fn index_timing_file_requires_timing() {
+        let error = Cli::try_parse_from([
+            "visiongrep",
+            "index",
+            "--dir",
+            "photos",
+            "--timing-file",
+            "report.json",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
     }
 
     #[test]
